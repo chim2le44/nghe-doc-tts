@@ -83,6 +83,7 @@ class PlaybackControllerTest {
     private lateinit var settingsRepo: SettingsRepository
     private lateinit var androidEngine: FakeTtsEngine
     private lateinit var vieNeuEngine: FakeTtsEngine
+    private lateinit var piperEngine: FakeTtsEngine
     private val fakeClock = AtomicLong(10_000L)
 
     @Before
@@ -101,6 +102,7 @@ class PlaybackControllerTest {
         settingsRepo = SettingsRepository(dataStore)
         androidEngine = FakeTtsEngine(EngineId.ANDROID_TTS, initialReady = true)
         vieNeuEngine = FakeTtsEngine(EngineId.VIENEU_NANO, initialReady = true)
+        piperEngine = FakeTtsEngine(EngineId.PIPER_VITS, initialReady = true)
     }
 
     @After
@@ -292,10 +294,10 @@ class PlaybackControllerTest {
     }
 
     @Test
-    fun sleepTimer_durationAndEndOfChapter_stopsAndPersistsProgress() = runTest {
+    fun sleepTimer_durationWaitsForCurrentSentenceFinish_andEndOfChapter_persistsProgress() = runTest {
         val controller = createController()
         try {
-            // Part A: Duration sleep timer expires mid-playback and pauses cleanly
+            // Part A: Duration sleep timer expires mid-sentence, waits for sentence to finish, then pauses cleanly before next sentence
             val docDuration = insertDoc(
                 title = "Sách hẹn giờ",
                 chapters = listOf("Chương 1" to listOf("Câu 0", "Câu 1", "Câu 2", "Câu 3"))
@@ -315,14 +317,25 @@ class PlaybackControllerTest {
             assertEquals(SleepTimerMode.Duration(500L), controller.state.value.sleepTimer)
             assertTrue(controller.state.value.isPlaying)
 
-            advanceTimeBy(500L)
-            runCurrent()
-            awaitUntil(controller) { !it.isPlaying && it.sleepTimer == SleepTimerMode.Off }
+            // Extend timer by 500ms -> 1000ms remaining
+            controller.extendSleepTimer(500L)
+            assertEquals(SleepTimerMode.Duration(1_000L), controller.state.value.sleepTimer)
 
+            advanceTimeBy(1_000L)
+            runCurrent()
+            awaitUntil(controller) { it.sleepTimer == SleepTimerMode.Off }
+            // Still finishing active sentence without chopping it mid-speech
+            assertEquals(0, androidEngine.stopCalls.get())
+
+            // Unblock active sentence -> finishes Câu 1, pauses before Câu 2
+            androidEngine.unblockAll()
+            awaitUntil(controller) { !it.isPlaying && it.sentenceIndex == 2 }
+
+            assertEquals(listOf("Câu 0", "Câu 1"), androidEngine.speakCalls.map { it.text })
             val afterDuration = db.documentDao().getDocumentById(docDuration)!!
             assertEquals(0, afterDuration.currentChapterIndex)
-            assertEquals(1, afterDuration.currentSentenceIndex)
-            assertTrue(androidEngine.stopCalls.get() >= 1)
+            assertEquals(2, afterDuration.currentSentenceIndex)
+            assertEquals(0, androidEngine.stopCalls.get())
 
             // Part B: EndOfChapter stops after last sentence of chapter 0 and advances saved progress to (1, 0)
             androidEngine.speakCalls.clear()
@@ -746,6 +759,72 @@ class PlaybackControllerTest {
         }
     }
 
+    @Test
+    fun restoreLastSessionIfIdle_hydratesPausedState_andListeningTimeEstimatorFormatsCleanly() = runTest {
+        val docId = insertDoc(
+            title = "Sách mở lại",
+            chapters = listOf(
+                "Chương 1" to listOf("Câu một dài.", "Câu hai dài."),
+                "Chương 2" to listOf("Câu ba dài.", "Câu bốn dài.")
+            )
+        )
+        db.documentDao().updateProgressWithGlobal(docId, chapterIndex = 1, sentenceIndex = 0, globalSentenceIndex = 2, lastOpenedAt = 9999L)
+
+        val controller = createController()
+        try {
+            controller.restoreLastSessionIfIdle()
+            awaitUntil(controller) { it.documentId == docId }
+
+            val state = controller.state.value
+            assertFalse(state.isPlaying)
+            assertEquals("Sách mở lại", state.documentTitle)
+            assertEquals(1, state.chapterIndex)
+            assertEquals(0, state.sentenceIndex)
+            assertEquals(2, state.globalSentenceIndex)
+            assertEquals(4, state.totalSentencesInDocument)
+            assertTrue(androidEngine.speakCalls.isEmpty())
+
+            val rem1x = ListeningTimeEstimator.estimateRemainingSeconds(
+                totalChars = 1800,
+                totalSentences = 10,
+                currentGlobalSentenceIndex = 5,
+                isCompleted = false,
+                speed = 1.0f
+            )
+            assertEquals(60L, rem1x)
+            assertEquals("~1 phút", ListeningTimeEstimator.formatRemainingTime(rem1x))
+            assertEquals("Đã nghe xong", ListeningTimeEstimator.formatRemainingTime(0L, isCompleted = true))
+        } finally {
+            controller.release()
+        }
+    }
+
+    @Test
+    fun piperEngine_playsWhenReadyAndFallsBackToAndroidWhenNotDownloaded() = runTest {
+        val controller = createController()
+        try {
+            settingsRepo.setDefaultEngine(EngineId.PIPER_VITS)
+            settingsRepo.setDefaultPiperVoice("vivos:2")
+            val docId = insertDoc(
+                title = "Sách Piper",
+                chapters = listOf("Chương 1" to listOf("Xin chào Piper."))
+            )
+
+            controller.playDocument(docId)
+            awaitUntil(controller) { !it.isPlaying && piperEngine.speakCalls.size == 1 }
+            assertEquals(EngineId.PIPER_VITS, controller.state.value.activeEngine)
+            assertEquals("vivos:2", piperEngine.speakCalls.single().params.voiceId)
+
+            piperEngine.ready.set(false)
+            controller.playDocument(docId)
+            awaitUntil(controller) { !it.isPlaying && androidEngine.speakCalls.size == 1 }
+            assertEquals(EngineId.ANDROID_TTS, controller.state.value.activeEngine)
+            assertEquals(PlaybackController.PIPER_NOT_READY_WARNING, controller.state.value.errorMessage)
+        } finally {
+            controller.release()
+        }
+    }
+
     private fun TestScope.createController(
         ioDispatcher: CoroutineDispatcher = StandardTestDispatcher(testScheduler)
     ): PlaybackController = PlaybackController(
@@ -753,9 +832,11 @@ class PlaybackControllerTest {
         settingsRepo = settingsRepo,
         androidEngine = androidEngine,
         vieNeuEngine = vieNeuEngine,
+        piperEngine = piperEngine,
         scope = this,
         ioDispatcher = ioDispatcher,
-        clockMs = { fakeClock.incrementAndGet() }
+        clockMs = { fakeClock.incrementAndGet() },
+        elapsedClockMs = { testScheduler.currentTime }
     )
 
     private suspend fun TestScope.awaitUntil(

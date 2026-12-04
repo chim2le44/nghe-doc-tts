@@ -10,6 +10,7 @@ object SentenceSplitter {
 
     private val ABBREVIATIONS = setOf(
         "tp.", "ths.", "ts.", "pgs.", "gs.",
+        "p.", "q.", "tx.", "tt.", "bs.", "ks.", "tr.", "sđt.", "ubnd.",
         "mr.", "mrs.", "ms.", "dr.", "st.",
         "v.v.", "etc."
     )
@@ -40,7 +41,20 @@ object SentenceSplitter {
         out: MutableList<SegmentedSentence>
     ) {
         if (text.isBlank()) return
+        val (firstPass, balanced) = scanParagraph(text, paragraphIndex, quoteAware = true)
+        if (balanced) {
+            out.addAll(firstPass)
+        } else {
+            out.addAll(scanParagraph(text, paragraphIndex, quoteAware = false).first)
+        }
+    }
 
+    private fun scanParagraph(
+        text: String,
+        paragraphIndex: Int,
+        quoteAware: Boolean
+    ): Pair<List<SegmentedSentence>, Boolean> {
+        val out = mutableListOf<SegmentedSentence>()
         val stack = mutableListOf<Char>()
         var start = 0
         var i = 0
@@ -49,25 +63,27 @@ object SentenceSplitter {
         while (i < length) {
             val ch = text[i]
 
-            val expectedClosing = OPENING_TO_CLOSING[ch]
-            if (expectedClosing != null) {
-                stack.add(expectedClosing)
-                i++
-                continue
-            }
+            if (quoteAware) {
+                val expectedClosing = OPENING_TO_CLOSING[ch]
+                if (expectedClosing != null) {
+                    stack.add(expectedClosing)
+                    i++
+                    continue
+                }
 
-            if (ch == '"') {
-                val idx = stack.lastIndexOf('"')
-                if (idx >= 0) stack.removeAt(idx) else stack.add('"')
-                i++
-                continue
-            }
+                if (ch == '"') {
+                    val idx = stack.lastIndexOf('"')
+                    if (idx >= 0) stack.removeAt(idx) else stack.add('"')
+                    i++
+                    continue
+                }
 
-            if (ch in CLOSING_CHARS) {
-                val idx = stack.lastIndexOf(ch)
-                if (idx >= 0) stack.removeAt(idx)
-                i++
-                continue
+                if (ch in CLOSING_CHARS) {
+                    val idx = stack.lastIndexOf(ch)
+                    if (idx >= 0) stack.removeAt(idx)
+                    i++
+                    continue
+                }
             }
 
             if (stack.isEmpty() && ch in TERMINAL_CHARS && isSentenceBreak(text, i)) {
@@ -90,6 +106,7 @@ object SentenceSplitter {
         if (start < length) {
             addIfValid(text.substring(start), paragraphIndex, out)
         }
+        return out to stack.isEmpty()
     }
 
     private fun isSentenceBreak(text: String, index: Int): Boolean {

@@ -39,6 +39,23 @@ class TtsPlaybackService : MediaSessionService() {
     private var hasAudioFocus = false
     private var pausedByFocusLoss = false
     private var noisyReceiverRegistered = false
+    private var screenReceiverRegistered = false
+
+    private val screenReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            val action = intent?.action ?: return
+            val pm = getSystemService(PowerManager::class.java)
+            val playing = controller?.state?.value?.isPlaying == true
+            val ignoringOpt = pm?.isIgnoringBatteryOptimizations(packageName) ?: false
+            AppLogger.i(
+                "Service",
+                "$action playing=$playing wakeLockHeld=${wakeLock?.isHeld == true} ignoringBatteryOpt=$ignoringOpt"
+            )
+            if (action == Intent.ACTION_SCREEN_OFF && playing) {
+                acquirePlaybackWakeLock()
+            }
+        }
+    }
 
     private val becomingNoisyReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -132,6 +149,17 @@ class TtsPlaybackService : MediaSessionService() {
         )
         noisyReceiverRegistered = true
 
+        ContextCompat.registerReceiver(
+            this,
+            screenReceiver,
+            IntentFilter().apply {
+                addAction(Intent.ACTION_SCREEN_OFF)
+                addAction(Intent.ACTION_SCREEN_ON)
+            },
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
+        screenReceiverRegistered = true
+
         serviceScope.launch {
             var wasPlaying = false
             var lastDocumentId: Long? = null
@@ -176,6 +204,14 @@ class TtsPlaybackService : MediaSessionService() {
         controller?.onTrimMemory(level)
     }
 
+    override fun onUpdateNotification(session: MediaSession, startInForegroundRequired: Boolean) {
+        AppLogger.d(
+            "Service",
+            "onUpdateNotification fgRequired=$startInForegroundRequired playing=${controller?.state?.value?.isPlaying == true}"
+        )
+        super.onUpdateNotification(session, startInForegroundRequired)
+    }
+
     override fun onDestroy() {
         AppLogger.i("Service", "TtsPlaybackService destroyed")
         pausedByFocusLoss = false
@@ -184,6 +220,10 @@ class TtsPlaybackService : MediaSessionService() {
         if (noisyReceiverRegistered) {
             runCatching { unregisterReceiver(becomingNoisyReceiver) }
             noisyReceiverRegistered = false
+        }
+        if (screenReceiverRegistered) {
+            runCatching { unregisterReceiver(screenReceiver) }
+            screenReceiverRegistered = false
         }
         serviceScope.cancel()
         mediaSession?.run {
@@ -244,7 +284,8 @@ class TtsPlaybackService : MediaSessionService() {
 
         fun start(context: Context) {
             val intent = Intent(context, TtsPlaybackService::class.java)
-            ContextCompat.startForegroundService(context, intent)
+            runCatching { context.startService(intent) }
+                .onFailure { ContextCompat.startForegroundService(context, intent) }
         }
     }
 }

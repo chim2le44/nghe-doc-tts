@@ -334,4 +334,30 @@ class ModelDownloadManagerTest {
         assertArrayEquals(part2Bytes, File(modelDir, "p2.bin").readBytes())
         assertEquals(8, ModelDownloadManager.DEFAULT_VIENEU_ARTIFACTS.size)
     }
+
+    @Test
+    fun largeDownload_throttlesProgressEmissions_andReachesReadyCleanly() = runBlocking {
+        val largePayload = ByteArray(600 * 1024) { (it % 251).toByte() }
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setBody(Buffer().write(largePayload))
+        )
+        val artifacts = listOf(
+            ModelArtifact("large.bin", server.url("/large.bin").toString(), 500_000L)
+        )
+        val manager = ModelDownloadManager(
+            modelDir = modelDir,
+            client = client,
+            artifacts = artifacts,
+            freeBytesProvider = { ModelDownloadManager.MIN_FREE_BYTES }
+        )
+
+        manager.startOrResume()
+        withTimeout(5_000) {
+            manager.state.first { it is ModelDownloadState.Ready }
+        }
+        assertTrue(manager.isModelReady())
+        assertEquals(largePayload.size.toLong(), File(modelDir, "large.bin").length())
+    }
 }

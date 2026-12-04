@@ -23,6 +23,7 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -33,18 +34,19 @@ import androidx.compose.material3.FloatingActionButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.ScaffoldDefaults
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -58,6 +60,8 @@ import androidx.compose.ui.unit.dp
 import com.local.ttsreader.AppContainer
 import com.local.ttsreader.data.db.DocumentEntity
 import com.local.ttsreader.data.db.SourceType
+import com.local.ttsreader.data.prefs.AppSettings
+import com.local.ttsreader.playback.ListeningTimeEstimator
 import com.local.ttsreader.playback.TtsPlaybackService
 import com.local.ttsreader.ui.components.SourceTypeBadge
 import com.local.ttsreader.ui.components.TactileCard
@@ -89,11 +93,14 @@ fun LibraryScreen(
     val documents by container.db.documentDao()
         .observeAllDocuments()
         .collectAsState(initial = emptyList())
+    val settings by container.settingsRepository.settings.collectAsState(initial = AppSettings())
     val playbackState by container.playbackController.state.collectAsState()
 
     var searchQuery by remember { mutableStateOf("") }
     var selectedFilter by remember { mutableStateOf(LibraryFilter.ALL) }
     var showAddSheet by remember { mutableStateOf(false) }
+    var renamingDoc by remember { mutableStateOf<DocumentEntity?>(null) }
+    var deletingDoc by remember { mutableStateOf<DocumentEntity?>(null) }
 
     val filteredDocuments = remember(documents, searchQuery, selectedFilter, playbackState.documentId) {
         val query = searchQuery.trim()
@@ -269,10 +276,12 @@ fun LibraryScreen(
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     items(filteredDocuments, key = { it.id }) { doc ->
+                        val isActive = doc.id == playbackState.documentId
+                        val effectiveSpeed = if (isActive) playbackState.speed else settings.speechSpeed
                         DocumentCard(
                             doc = doc,
-                            isActive = doc.id == playbackState.documentId,
-                            container = container,
+                            isActive = isActive,
+                            speed = effectiveSpeed,
                             onPlay = { startPlayback(doc.id) },
                             onAddToQueue = {
                                 scope.launch {
@@ -282,14 +291,19 @@ fun LibraryScreen(
                                     snackbarHostState.showSnackbar("Đã thêm vào hàng đợi")
                                 }
                             },
-                            onDelete = {
+                            onRename = { renamingDoc = doc },
+                            onResetProgress = {
                                 scope.launch {
-                                    container.playbackController.clearDocumentIfActive(doc.id)
-                                    withContext(Dispatchers.IO) {
-                                        container.db.documentDao().deleteDocument(doc.id)
+                                    if (doc.id == playbackState.documentId) {
+                                        container.playbackController.clearDocumentIfActive(doc.id)
                                     }
+                                    withContext(Dispatchers.IO) {
+                                        container.db.documentDao().resetProgress(doc.id, System.currentTimeMillis())
+                                    }
+                                    snackbarHostState.showSnackbar("Đã đặt lại tiến độ về đầu")
                                 }
-                            }
+                            },
+                            onDelete = { deletingDoc = doc }
                         )
                     }
                 }
@@ -316,45 +330,113 @@ fun LibraryScreen(
             onDismiss = { showAddSheet = false }
         )
     }
+
+    renamingDoc?.let { target ->
+        var newTitle by remember(target.id) { mutableStateOf(target.title) }
+        AlertDialog(
+            onDismissRequest = { renamingDoc = null },
+            title = { Text("Đổi tên tài liệu") },
+            text = {
+                OutlinedTextField(
+                    value = newTitle,
+                    onValueChange = { newTitle = it },
+                    label = { Text("Tên hiển thị") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = newTitle.isNotBlank(),
+                    onClick = {
+                        val trimmed = newTitle.trim()
+                        renamingDoc = null
+                        scope.launch {
+                            withContext(Dispatchers.IO) {
+                                container.db.documentDao().renameDocument(target.id, trimmed)
+                            }
+                            if (target.id == playbackState.documentId) {
+                                container.playbackController.restoreLastSessionIfIdle()
+                            }
+                        }
+                    }
+                ) {
+                    Text("Lưu")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { renamingDoc = null }) {
+                    Text("Hủy")
+                }
+            }
+        )
+    }
+
+    deletingDoc?.let { target ->
+        AlertDialog(
+            onDismissRequest = { deletingDoc = null },
+            title = { Text("Xóa tài liệu?") },
+            text = {
+                Text("Bạn có chắc muốn xóa \"${target.title}\" khỏi thư viện và hàng đợi không?")
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        deletingDoc = null
+                        scope.launch {
+                            container.playbackController.clearDocumentIfActive(target.id)
+                            withContext(Dispatchers.IO) {
+                                container.db.documentDao().deleteDocument(target.id)
+                            }
+                        }
+                    }
+                ) {
+                    Text("Xóa", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { deletingDoc = null }) {
+                    Text("Hủy")
+                }
+            }
+        )
+    }
 }
 
 @Composable
 private fun DocumentCard(
     doc: DocumentEntity,
     isActive: Boolean,
-    container: AppContainer,
+    speed: Float,
     onPlay: () -> Unit,
     onAddToQueue: () -> Unit,
+    onRename: () -> Unit,
+    onResetProgress: () -> Unit,
     onDelete: () -> Unit
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
 
-    val progressFraction by produceState(
-        initialValue = computeDirectProgress(doc),
-        doc.id,
-        doc.currentChapterIndex,
-        doc.currentSentenceIndex,
-        doc.totalSentences,
-        doc.isCompleted
-    ) {
-        value = if (doc.isCompleted) {
-            1f
-        } else if (doc.totalSentences <= 0) {
-            0f
-        } else if (doc.currentChapterIndex == 0) {
-            (doc.currentSentenceIndex.toFloat() / doc.totalSentences).coerceIn(0f, 1f)
-        } else {
-            val chapters = withContext(Dispatchers.IO) {
-                container.db.documentDao().getChapters(doc.id)
-            }
-            val priorCount = chapters
-                .filter { it.chapterIndex < doc.currentChapterIndex }
-                .sumOf { it.sentenceCount }
-            ((priorCount + doc.currentSentenceIndex).toFloat() / doc.totalSentences).coerceIn(0f, 1f)
-        }
+    val globalIndex = doc.currentGlobalSentenceIndex
+        .coerceAtLeast(if (doc.currentChapterIndex == 0) doc.currentSentenceIndex else 0)
+    val progressFraction = when {
+        doc.isCompleted -> 1f
+        doc.totalSentences <= 0 -> 0f
+        else -> (globalIndex.toFloat() / doc.totalSentences.toFloat()).coerceIn(0f, 1f)
     }
-
     val percent = (progressFraction * 100f).roundToInt().coerceIn(0, 100)
+    val remainingSec = ListeningTimeEstimator.estimateRemainingSeconds(
+        totalChars = doc.totalChars,
+        totalSentences = doc.totalSentences,
+        currentGlobalSentenceIndex = globalIndex,
+        isCompleted = doc.isCompleted,
+        speed = speed
+    )
+    val remainingText = ListeningTimeEstimator.formatRemainingTime(remainingSec, doc.isCompleted)
+    val statusLine = when {
+        doc.isCompleted -> "Đã nghe xong · 100%"
+        remainingText.isNotEmpty() -> "$percent% · Còn $remainingText · ${doc.totalSentences} câu"
+        else -> "$percent% · ${doc.totalSentences} câu"
+    }
 
     TactileCard(
         highlighted = isActive,
@@ -399,6 +481,20 @@ private fun DocumentCard(
                             }
                         )
                         DropdownMenuItem(
+                            text = { Text("Đổi tên") },
+                            onClick = {
+                                menuExpanded = false
+                                onRename()
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Đặt lại tiến độ") },
+                            onClick = {
+                                menuExpanded = false
+                                onResetProgress()
+                            }
+                        )
+                        DropdownMenuItem(
                             text = { Text("Xóa") },
                             onClick = {
                                 menuExpanded = false
@@ -418,7 +514,7 @@ private fun DocumentCard(
             ) {
                 SourceTypeBadge(sourceType = doc.sourceType)
                 Text(
-                    text = if (doc.isCompleted) "Đã nghe xong · 100%" else "$percent% · ${doc.totalSentences} câu",
+                    text = statusLine,
                     style = MaterialTheme.typography.bodySmall,
                     color = if (isActive) {
                         MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f)
@@ -440,11 +536,4 @@ private fun DocumentCard(
             )
         }
     }
-}
-
-private fun computeDirectProgress(doc: DocumentEntity): Float = when {
-    doc.isCompleted -> 1f
-    doc.totalSentences <= 0 -> 0f
-    doc.currentChapterIndex == 0 -> (doc.currentSentenceIndex.toFloat() / doc.totalSentences).coerceIn(0f, 1f)
-    else -> 0f
 }

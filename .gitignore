@@ -8,6 +8,7 @@ build/
 build/sea-g2p-src/
 app/build/
 app/.cxx/
+app/libs/*.aar
 .idea/
 *.iml
 *.apk

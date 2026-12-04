@@ -14,6 +14,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -133,6 +134,24 @@ class IntentWiringTest {
         app.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW)
         @Suppress("DEPRECATION")
         app.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_COMPLETE)
+    }
+
+    @Test
+    fun extractSharedWebUrl_extractsTitlePlusUrlShare_andRejectsMultiParagraphText() {
+        assertEquals(
+            "https://vnexpress.net/bai-viet-123.html",
+            MainActivity.extractSharedWebUrl("https://vnexpress.net/bai-viet-123.html")
+        )
+        assertEquals(
+            "https://vnexpress.net/bai-viet-123.html",
+            MainActivity.extractSharedWebUrl("Tin mới trong ngày\nhttps://vnexpress.net/bai-viet-123.html.")
+        )
+        assertNull(
+            MainActivity.extractSharedWebUrl("Đoạn văn bản thông thường không có đường dẫn.")
+        )
+        assertNull(
+            MainActivity.extractSharedWebUrl("Xem https://a.com và https://b.com nhé")
+        )
     }
 
     private suspend fun <T> awaitCondition(timeoutMs: Long = 5_000L, check: suspend () -> T?): T? {

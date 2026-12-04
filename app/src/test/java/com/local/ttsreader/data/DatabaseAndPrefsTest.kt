@@ -3,6 +3,9 @@ package com.local.ttsreader.data
 import android.content.Context
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.room.Room
+import androidx.sqlite.db.SupportSQLiteDatabase
+import androidx.sqlite.db.SupportSQLiteOpenHelper
+import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
 import androidx.test.core.app.ApplicationProvider
 import com.local.ttsreader.data.db.AppDatabase
 import com.local.ttsreader.data.db.ChapterEntity
@@ -271,5 +274,102 @@ class DatabaseAndPrefsTest {
             ),
             updated.cleanup
         )
+    }
+
+    @Test
+    fun migration1To2_backfillsTotalCharsGlobalIndexAndWholeWordWithoutDataLoss() = runTest {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val dbFile = tempFolder.newFile("migration_v1_to_v2.db")
+
+        val v1Helper = FrameworkSQLiteOpenHelperFactory().create(
+            SupportSQLiteOpenHelper.Configuration.builder(context)
+                .name(dbFile.absolutePath)
+                .callback(object : SupportSQLiteOpenHelper.Callback(1) {
+                    override fun onCreate(db: SupportSQLiteDatabase) {
+                        db.execSQL(
+                            "CREATE TABLE IF NOT EXISTS `documents` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                                "`title` TEXT NOT NULL, `sourceType` TEXT NOT NULL, `sourceRef` TEXT, " +
+                                "`createdAt` INTEGER NOT NULL, `lastOpenedAt` INTEGER NOT NULL, " +
+                                "`currentChapterIndex` INTEGER NOT NULL, `currentSentenceIndex` INTEGER NOT NULL, " +
+                                "`totalSentences` INTEGER NOT NULL, `isCompleted` INTEGER NOT NULL, " +
+                                "`preferredEngineId` TEXT, `preferredVoiceId` TEXT)"
+                        )
+                        db.execSQL(
+                            "CREATE TABLE IF NOT EXISTS `chapters` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                                "`documentId` INTEGER NOT NULL, `chapterIndex` INTEGER NOT NULL, " +
+                                "`title` TEXT NOT NULL, `sentenceCount` INTEGER NOT NULL, " +
+                                "FOREIGN KEY(`documentId`) REFERENCES `documents`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)"
+                        )
+                        db.execSQL("CREATE INDEX IF NOT EXISTS `index_chapters_documentId` ON `chapters` (`documentId`)")
+                        db.execSQL(
+                            "CREATE TABLE IF NOT EXISTS `sentences` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                                "`documentId` INTEGER NOT NULL, `chapterIndex` INTEGER NOT NULL, " +
+                                "`sentenceIndex` INTEGER NOT NULL, `paragraphIndex` INTEGER NOT NULL, `text` TEXT NOT NULL, " +
+                                "FOREIGN KEY(`documentId`) REFERENCES `documents`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)"
+                        )
+                        db.execSQL("CREATE INDEX IF NOT EXISTS `index_sentences_documentId_chapterIndex_sentenceIndex` ON `sentences` (`documentId`, `chapterIndex`, `sentenceIndex`)")
+                        db.execSQL(
+                            "CREATE TABLE IF NOT EXISTS `queue_items` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                                "`documentId` INTEGER NOT NULL, `position` INTEGER NOT NULL, " +
+                                "FOREIGN KEY(`documentId`) REFERENCES `documents`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)"
+                        )
+                        db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_queue_items_documentId` ON `queue_items` (`documentId`)")
+                        db.execSQL(
+                            "CREATE TABLE IF NOT EXISTS `pronunciation_rules` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                                "`pattern` TEXT NOT NULL, `replacement` TEXT NOT NULL, `isRegex` INTEGER NOT NULL, " +
+                                "`ignoreCase` INTEGER NOT NULL, `isEnabled` INTEGER NOT NULL, `sortOrder` INTEGER NOT NULL)"
+                        )
+                    }
+
+                    override fun onUpgrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+                })
+                .build()
+        )
+        v1Helper.writableDatabase.use { sqlDb ->
+            sqlDb.execSQL(
+                "INSERT INTO documents (id, title, sourceType, sourceRef, createdAt, lastOpenedAt, " +
+                    "currentChapterIndex, currentSentenceIndex, totalSentences, isCompleted, preferredEngineId, preferredVoiceId) " +
+                    "VALUES (1, 'Sách v1', 'TXT', NULL, 100, 200, 1, 1, 5, 0, NULL, NULL)"
+            )
+            sqlDb.execSQL("INSERT INTO chapters (documentId, chapterIndex, title, sentenceCount) VALUES (1, 0, 'C1', 2)")
+            sqlDb.execSQL("INSERT INTO chapters (documentId, chapterIndex, title, sentenceCount) VALUES (1, 1, 'C2', 3)")
+            sqlDb.execSQL("INSERT INTO sentences (documentId, chapterIndex, sentenceIndex, paragraphIndex, text) VALUES (1, 0, 0, 0, '12345')")
+            sqlDb.execSQL("INSERT INTO sentences (documentId, chapterIndex, sentenceIndex, paragraphIndex, text) VALUES (1, 0, 1, 0, '12345')")
+            sqlDb.execSQL("INSERT INTO sentences (documentId, chapterIndex, sentenceIndex, paragraphIndex, text) VALUES (1, 1, 0, 0, '12345')")
+            sqlDb.execSQL("INSERT INTO sentences (documentId, chapterIndex, sentenceIndex, paragraphIndex, text) VALUES (1, 1, 1, 0, '12345')")
+            sqlDb.execSQL("INSERT INTO sentences (documentId, chapterIndex, sentenceIndex, paragraphIndex, text) VALUES (1, 1, 2, 0, '12345')")
+            sqlDb.execSQL(
+                "INSERT INTO pronunciation_rules (pattern, replacement, isRegex, ignoreCase, isEnabled, sortOrder) " +
+                    "VALUES ('TTS', 'ti ti ét', 0, 1, 1, 0)"
+            )
+        }
+        v1Helper.close()
+
+        val migratedDb = Room.databaseBuilder(context, AppDatabase::class.java, dbFile.absolutePath)
+            .addMigrations(AppDatabase.MIGRATION_1_2)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            val doc = migratedDb.documentDao().getDocumentById(1L)!!
+            assertEquals("Sách v1", doc.title)
+            assertEquals(25, doc.totalChars)
+            assertEquals(3, doc.currentGlobalSentenceIndex)
+
+            val rules = migratedDb.dictionaryDao().getEnabledRulesOrdered()
+            assertEquals(1, rules.size)
+            assertEquals(false, rules[0].wholeWord)
+
+            migratedDb.documentDao().renameDocument(1L, "Sách đã đổi tên")
+            assertEquals("Sách đã đổi tên", migratedDb.documentDao().getDocumentById(1L)!!.title)
+
+            migratedDb.documentDao().resetProgress(1L, 999L)
+            val resetDoc = migratedDb.documentDao().getDocumentById(1L)!!
+            assertEquals(0, resetDoc.currentChapterIndex)
+            assertEquals(0, resetDoc.currentSentenceIndex)
+            assertEquals(0, resetDoc.currentGlobalSentenceIndex)
+            assertEquals(999L, resetDoc.lastOpenedAt)
+        } finally {
+            migratedDb.close()
+        }
     }
 }

@@ -159,4 +159,39 @@ class TextPipelineTest {
         assertEquals("Dùng Ti ti ét và Ti ti ét, 2025.", output)
         assertEquals("Dùng TTS và tts, 2025.", source)
     }
+
+    @Test
+    fun pronunciationProcessor_wholeWordRule_neverCorruptsVietnameseCompoundWords() {
+        val rules = listOf(
+            PronunciationRuleEntity(
+                id = 1,
+                pattern = "AI",
+                replacement = "ây ai",
+                isRegex = false,
+                ignoreCase = true,
+                wholeWord = true,
+                sortOrder = 1
+            )
+        )
+        val input = "Ngày mai bài toán sai, nhưng ai cũng học AI và (AI)."
+        val output = PronunciationProcessor.apply(input, rules)
+        assertEquals("Ngày mai bài toán sai, nhưng ây ai cũng học ây ai và (ây ai).", output)
+    }
+
+    @Test
+    fun splitParagraphs_handlesUnbalancedQuotes_andVietnameseAbbreviations() {
+        val unbalanced = "Cô nói: \"Mở cửa ra! Rồi đi vào."
+        val abbrev = "Tại p. Bến Nghé, q. 1, bs. Lan và ubnd. đã họp xong. Câu tiếp theo."
+
+        val result = SentenceSplitter.splitParagraphs(listOf(unbalanced, abbrev))
+        assertEquals(
+            listOf(
+                SegmentedSentence(0, "Cô nói: \"Mở cửa ra!"),
+                SegmentedSentence(0, "Rồi đi vào."),
+                SegmentedSentence(1, "Tại p. Bến Nghé, q. 1, bs. Lan và ubnd. đã họp xong."),
+                SegmentedSentence(1, "Câu tiếp theo.")
+            ),
+            result
+        )
+    }
 }

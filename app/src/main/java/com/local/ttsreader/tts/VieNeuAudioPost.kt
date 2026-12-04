@@ -14,6 +14,12 @@ object VieNeuAudioPost {
     private val THRESH_RATIO = 10f.pow(EDGE_THRESH_DB / 20f)
     private const val ABS_FLOOR = 1e-4f
 
+    data class TrimmedAudio(
+        val samples: FloatArray,
+        val leadSilence: Int,
+        val tailSilence: Int
+    )
+
     fun edgeSilence(samples: FloatArray, sampleRate: Int = DEFAULT_SAMPLE_RATE): Pair<Int, Int> {
         if (samples.isEmpty()) return 0 to 0
         val hop = maxOf(1, sampleRate / 100)
@@ -49,13 +55,16 @@ object VieNeuAudioPost {
         return lead to tail
     }
 
-    fun trimAndFade(samples: FloatArray, sampleRate: Int = DEFAULT_SAMPLE_RATE): FloatArray {
-        if (samples.isEmpty()) return samples
+    fun trimAndFadeWithEdges(
+        samples: FloatArray,
+        sampleRate: Int = DEFAULT_SAMPLE_RATE
+    ): TrimmedAudio {
+        if (samples.isEmpty()) return TrimmedAudio(samples, 0, 0)
         val (lead, tail) = edgeSilence(samples, sampleRate)
         val keep = (EDGE_KEEP_S * sampleRate).toInt()
         val start = maxOf(0, lead - keep)
         val end = samples.size - maxOf(0, tail - keep)
-        if (end <= start) return FloatArray(0)
+        if (end <= start) return TrimmedAudio(FloatArray(0), 0, 0)
 
         val out = samples.copyOfRange(start, end)
         val fadeSamples = minOf((EDGE_FADE_S * sampleRate).toInt(), out.size / 2)
@@ -67,7 +76,24 @@ object VieNeuAudioPost {
                 out[out.size - 1 - i] *= gain
             }
         }
-        return out
+        val (postLead, postTailRaw) = edgeSilence(out, sampleRate)
+        val postTail = if (postLead >= out.size) out.size else postTailRaw
+        return TrimmedAudio(out, postLead, postTail)
+    }
+
+    fun trimAndFade(samples: FloatArray, sampleRate: Int = DEFAULT_SAMPLE_RATE): FloatArray =
+        trimAndFadeWithEdges(samples, sampleRate).samples
+
+    fun pausePadSamplesFromEdges(
+        prevTailSilence: Int,
+        nextLeadSilence: Int,
+        sampleRate: Int = DEFAULT_SAMPLE_RATE,
+        gap: GapType,
+        speed: Float = 1.0f
+    ): Int {
+        val speedScale = 1f / sqrt(speed.coerceIn(0.5f, 3.0f))
+        val target = (gap.silenceSeconds * speedScale * sampleRate).toInt()
+        return maxOf(0, target - prevTailSilence - nextLeadSilence)
     }
 
     fun pausePadSamples(
@@ -80,8 +106,6 @@ object VieNeuAudioPost {
         val (prevLead, prevTailRaw) = edgeSilence(prev, sampleRate)
         val prevTail = if (prevLead >= prev.size) prev.size else prevTailRaw
         val (nextLead, _) = edgeSilence(next, sampleRate)
-        val speedScale = 1f / sqrt(speed.coerceIn(0.5f, 3.0f))
-        val target = (gap.silenceSeconds * speedScale * sampleRate).toInt()
-        return maxOf(0, target - prevTail - nextLead)
+        return pausePadSamplesFromEdges(prevTail, nextLead, sampleRate, gap, speed)
     }
 }

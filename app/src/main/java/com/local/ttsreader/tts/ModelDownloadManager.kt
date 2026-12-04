@@ -327,6 +327,8 @@ class ModelDownloadManager(
                 try {
                     body.byteStream().use { input ->
                         val buffer = ByteArray(16 * 1024)
+                        var lastEmitMs = 0L
+                        var lastEmitBytes = done[index]
                         while (true) {
                             if (!isRunActive(runId)) throw CancellationException()
                             val read = input.read(buffer)
@@ -335,8 +337,16 @@ class ModelDownloadManager(
                             streamBytesRead += read
                             done[index] += read
                             knownSize[index] = maxOf(knownSize[index], done[index])
-                            emitDownloading(runId, done, knownSize, artifact.filename)
+                            val nowMs = System.currentTimeMillis()
+                            if (nowMs - lastEmitMs >= PROGRESS_EMIT_INTERVAL_MS ||
+                                done[index] - lastEmitBytes >= PROGRESS_EMIT_BYTES_STEP
+                            ) {
+                                lastEmitMs = nowMs
+                                lastEmitBytes = done[index]
+                                emitDownloading(runId, done, knownSize, artifact.filename)
+                            }
                         }
+                        emitDownloading(runId, done, knownSize, artifact.filename)
                         fos.fd.sync()
                     }
                 } finally {
@@ -417,6 +427,8 @@ class ModelDownloadManager(
 
     companion object {
         const val MIN_FREE_BYTES: Long = 500L * 1024 * 1024
+        private const val PROGRESS_EMIT_INTERVAL_MS = 150L
+        private const val PROGRESS_EMIT_BYTES_STEP = 256L * 1024L
 
         private val CONTENT_RANGE_REGEX =
             Regex("""^bytes\s+(\d+)-(\d+)/(\d+|\*)$""", RegexOption.IGNORE_CASE)

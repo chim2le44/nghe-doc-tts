@@ -8,13 +8,14 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.QueueMusic
+import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -27,6 +28,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.PrimaryTabRow
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -36,6 +38,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.unit.dp
 import com.local.ttsreader.data.db.SourceType
 import com.local.ttsreader.ingest.DocumentImporter
@@ -54,6 +57,7 @@ fun AddContentSheet(
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val scope = rememberCoroutineScope()
+    val clipboard = LocalClipboardManager.current
 
     var selectedTab by remember { mutableIntStateOf(0) }
     var pasteTitle by remember { mutableStateOf("") }
@@ -61,6 +65,7 @@ fun AddContentSheet(
     var webUrl by remember { mutableStateOf("") }
     var isImporting by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
+    var fileQueueMode by remember { mutableStateOf(false) }
 
     fun runImport(action: suspend () -> Unit) {
         if (isImporting) return
@@ -80,11 +85,16 @@ fun AddContentSheet(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
         if (uri != null) {
+            val queueAfterImport = fileQueueMode
             runImport {
                 val docId = withContext(Dispatchers.IO) {
                     documentImporter.importUri(uri)
                 }
-                onPlayNow(docId)
+                if (queueAfterImport) {
+                    onAddToQueue(docId)
+                } else {
+                    onPlayNow(docId)
+                }
             }
         }
     }
@@ -155,6 +165,27 @@ fun AddContentSheet(
 
             when (selectedTab) {
                 0 -> {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End
+                    ) {
+                        TextButton(
+                            enabled = !isImporting,
+                            onClick = {
+                                val clip = clipboard.getText()?.text?.trim().orEmpty()
+                                if (clip.isEmpty()) {
+                                    errorMessage = "Clipboard đang trống."
+                                } else {
+                                    pasteText = clip
+                                    errorMessage = null
+                                }
+                            }
+                        ) {
+                            Icon(Icons.Default.ContentPaste, contentDescription = null)
+                            Spacer(Modifier.width(6.dp))
+                            Text("Dán từ Clipboard")
+                        }
+                    }
                     OutlinedTextField(
                         value = pasteTitle,
                         onValueChange = { pasteTitle = it },
@@ -232,23 +263,46 @@ fun AddContentSheet(
                         enabled = !isImporting,
                         modifier = Modifier.fillMaxWidth()
                     )
-                    Button(
-                        onClick = {
-                            if (webUrl.isBlank()) {
-                                errorMessage = "Vui lòng nhập đường dẫn bài viết."
-                                return@Button
-                            }
-                            runImport {
-                                val docId = withContext(Dispatchers.IO) {
-                                    documentImporter.importWebUrl(webUrl)
-                                }
-                                onPlayNow(docId)
-                            }
-                        },
-                        enabled = !isImporting,
-                        modifier = Modifier.fillMaxWidth()
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Text("Tải & Nghe ngay")
+                        OutlinedButton(
+                            onClick = {
+                                if (webUrl.isBlank()) {
+                                    errorMessage = "Vui lòng nhập đường dẫn bài viết."
+                                    return@OutlinedButton
+                                }
+                                runImport {
+                                    val docId = withContext(Dispatchers.IO) {
+                                        documentImporter.importWebUrl(webUrl)
+                                    }
+                                    onAddToQueue(docId)
+                                }
+                            },
+                            enabled = !isImporting,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Thêm vào Hàng đợi")
+                        }
+                        Button(
+                            onClick = {
+                                if (webUrl.isBlank()) {
+                                    errorMessage = "Vui lòng nhập đường dẫn bài viết."
+                                    return@Button
+                                }
+                                runImport {
+                                    val docId = withContext(Dispatchers.IO) {
+                                        documentImporter.importWebUrl(webUrl)
+                                    }
+                                    onPlayNow(docId)
+                                }
+                            },
+                            enabled = !isImporting,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Tải & Nghe ngay")
+                        }
                     }
                 }
 
@@ -256,7 +310,7 @@ fun AddContentSheet(
                     TactileCard(elevation = 2.dp, modifier = Modifier.fillMaxWidth()) {
                         Column(
                             modifier = Modifier.padding(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
                             Text(
                                 text = "Hỗ trợ định dạng TXT, EPUB và PDF từ bộ nhớ thiết bị.",
@@ -265,6 +319,7 @@ fun AddContentSheet(
                             )
                             Button(
                                 onClick = {
+                                    fileQueueMode = false
                                     openDocumentLauncher.launch(
                                         arrayOf(
                                             "text/plain",
@@ -279,7 +334,26 @@ fun AddContentSheet(
                             ) {
                                 Icon(Icons.Default.UploadFile, contentDescription = null)
                                 Spacer(Modifier.width(8.dp))
-                                Text("Mở file (TXT / EPUB / PDF)")
+                                Text("Mở file & Nghe ngay")
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    fileQueueMode = true
+                                    openDocumentLauncher.launch(
+                                        arrayOf(
+                                            "text/plain",
+                                            "application/epub+zip",
+                                            "application/pdf",
+                                            "*/*"
+                                        )
+                                    )
+                                },
+                                enabled = !isImporting,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Icon(Icons.AutoMirrored.Filled.QueueMusic, contentDescription = null)
+                                Spacer(Modifier.width(8.dp))
+                                Text("Chọn file thêm vào Hàng đợi")
                             }
                         }
                     }

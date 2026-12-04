@@ -53,6 +53,33 @@ interface DocumentDao {
     )
 
     @Query(
+        "UPDATE documents SET currentChapterIndex = :chapterIndex, " +
+            "currentSentenceIndex = :sentenceIndex, " +
+            "currentGlobalSentenceIndex = :globalSentenceIndex, " +
+            "lastOpenedAt = :lastOpenedAt WHERE id = :documentId"
+    )
+    suspend fun updateProgressWithGlobal(
+        documentId: Long,
+        chapterIndex: Int,
+        sentenceIndex: Int,
+        globalSentenceIndex: Int,
+        lastOpenedAt: Long
+    )
+
+    @Query("UPDATE documents SET title = :title WHERE id = :documentId")
+    suspend fun renameDocument(documentId: Long, title: String)
+
+    @Query(
+        "UPDATE documents SET currentChapterIndex = 0, currentSentenceIndex = 0, " +
+            "currentGlobalSentenceIndex = 0, isCompleted = 0, lastOpenedAt = :lastOpenedAt " +
+            "WHERE id = :documentId"
+    )
+    suspend fun resetProgress(documentId: Long, lastOpenedAt: Long)
+
+    @Query("SELECT * FROM documents WHERE isCompleted = 0 ORDER BY lastOpenedAt DESC, id DESC LIMIT 1")
+    suspend fun getMostRecentActiveDocument(): DocumentEntity?
+
+    @Query(
         "UPDATE documents SET preferredEngineId = :engineId, preferredVoiceId = :voiceId " +
             "WHERE id = :documentId"
     )

@@ -8,7 +8,7 @@ import androidx.room.TypeConverter
 
 enum class SourceType { PASTE, PROCESS_TEXT, WEB, TXT, EPUB, PDF }
 
-enum class EngineId { ANDROID_TTS, VIENEU_NANO }
+enum class EngineId { ANDROID_TTS, VIENEU_NANO, PIPER_VITS }
 
 class DbConverters {
     @TypeConverter
@@ -37,7 +37,9 @@ data class DocumentEntity(
     val totalSentences: Int,
     val isCompleted: Boolean = false,
     val preferredEngineId: EngineId? = null,
-    val preferredVoiceId: String? = null
+    val preferredVoiceId: String? = null,
+    val totalChars: Int = 0,
+    val currentGlobalSentenceIndex: Int = 0
 )
 
 @Entity(
@@ -107,5 +109,6 @@ data class PronunciationRuleEntity(
     val isRegex: Boolean = false,
     val ignoreCase: Boolean = true,
     val isEnabled: Boolean = true,
-    val sortOrder: Int = 0
+    val sortOrder: Int = 0,
+    val wholeWord: Boolean = false
 )

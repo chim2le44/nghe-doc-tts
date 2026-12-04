@@ -58,6 +58,10 @@ class VieNeuOnnxSynthesizer(private val modelDir: File) : ChunkSynthesizer {
     private val durationPredictor: OrtSession
     private val vectorEstimator: OrtSession
     private val codecDecoder: OrtSession
+    private val nullCtxT: OnnxTensor
+    private val nullMaskT: OnnxTensor
+    private val nullSpkT: OnnxTensor
+    private val nullStyleT: OnnxTensor
     private var seaG2pHandle: Long = 0L
 
     @Volatile
@@ -73,6 +77,10 @@ class VieNeuOnnxSynthesizer(private val modelDir: File) : ChunkSynthesizer {
         var openedDur: OrtSession? = null
         var openedVe: OrtSession? = null
         var openedDec: OrtSession? = null
+        var createdNullCtxT: OnnxTensor? = null
+        var createdNullMaskT: OnnxTensor? = null
+        var createdNullSpkT: OnnxTensor? = null
+        var createdNullStyleT: OnnxTensor? = null
 
         try {
             config = loadConfig(File(modelDir, "config.json"))
@@ -91,7 +99,7 @@ class VieNeuOnnxSynthesizer(private val modelDir: File) : ChunkSynthesizer {
             openedHandle = SeaG2pNative.open(File(modelDir, "sea_g2p.bin").absolutePath)
             seaG2pHandle = openedHandle
 
-            val intraThreads = minOf(maxOf(Runtime.getRuntime().availableProcessors() / 2, 1), 4)
+            val intraThreads = minOf(maxOf(Runtime.getRuntime().availableProcessors() / 2, 1), 2)
             OrtSession.SessionOptions().use { opts ->
                 opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
                 opts.setIntraOpNumThreads(intraThreads)
@@ -115,10 +123,32 @@ class VieNeuOnnxSynthesizer(private val modelDir: File) : ChunkSynthesizer {
             nullCtxShape = ctxShape
             nullMask[0] = config.bosId != config.padId
             nullMask[1] = config.eosId != config.padId
+
+            createdNullCtxT = OnnxTensor.createTensor(env, FloatBuffer.wrap(nullCtx), nullCtxShape)
+            createdNullMaskT = OnnxTensor.createTensor(env, Array(1) { nullMask })
+            createdNullSpkT = OnnxTensor.createTensor(
+                env,
+                FloatBuffer.wrap(nullSpk),
+                longArrayOf(1L, nullSpk.size.toLong())
+            )
+            createdNullStyleT = OnnxTensor.createTensor(
+                env,
+                FloatBuffer.wrap(nullStyle),
+                longArrayOf(1L, styleRows, styleCols)
+            )
+            nullCtxT = createdNullCtxT
+            nullMaskT = createdNullMaskT
+            nullSpkT = createdNullSpkT
+            nullStyleT = createdNullStyleT
+
             val elapsedMs = System.currentTimeMillis() - loadStartMs
             AppLogger.i("VieNeuOnnx", "Loaded 4 ONNX sessions + sea-g2p in ${elapsedMs}ms (threads=$intraThreads)")
         } catch (t: Throwable) {
             AppLogger.e("VieNeuOnnx", "Failed to load ONNX sessions", t)
+            runCatching { createdNullCtxT?.close() }
+            runCatching { createdNullMaskT?.close() }
+            runCatching { createdNullSpkT?.close() }
+            runCatching { createdNullStyleT?.close() }
             runCatching { openedText?.close() }
             runCatching { openedDur?.close() }
             runCatching { openedVe?.close() }
@@ -163,84 +193,92 @@ class VieNeuOnnxSynthesizer(private val modelDir: File) : ChunkSynthesizer {
         val pStyleCols = if (preset.styleCols > 0) preset.styleCols.toLong() else styleCols
 
         val (ctxData, ctxShape) = encodeTextContext(ids, preset.style, pStyleRows, pStyleCols)
-        val logS = predictLogDuration(ctxData, ctxShape, ctxMask, preset.speakerEmb)
-
-        val effectiveSpeed = maxOf(speed.toDouble(), 0.5)
-        val secs = minOf(exp(logS.toDouble()) / effectiveSpeed, MAX_CHUNK_SECONDS)
-        val tFrames = maxOf(MIN_FRAMES, (secs * config.flowFps).roundToInt())
-
-        val latentSize = LATENT_CHANNELS * tFrames
-        val x = FloatArray(latentSize)
-        val rng = Random()
-        for (i in x.indices) {
-            x[i] = rng.nextGaussian().toFloat()
-        }
-
-        val n = maxOf(1, quality.steps)
-        val sway = quality.sway.toDouble()
-        val tg = DoubleArray(n + 1) { idx ->
-            val u = idx.toDouble() / n.toDouble()
-            u + sway * (cos(PI / 2.0 * u) - 1.0 + u)
-        }
-
-        val latentShape = longArrayOf(1L, LATENT_CHANNELS.toLong(), tFrames.toLong())
         val spkShape = longArrayOf(1L, preset.speakerEmb.size.toLong())
         val styleShape = longArrayOf(1L, pStyleRows, pStyleCols)
-        val nullSpkShape = longArrayOf(1L, nullSpk.size.toLong())
-        val nullStyleShape = longArrayOf(1L, styleRows, styleCols)
 
-        for (i in 0 until n) {
-            if (closed || isCancelled()) throw CancellationException("VieNeu synthesis cancelled.")
+        OnnxTensor.createTensor(env, FloatBuffer.wrap(ctxData), ctxShape).use { ctxT ->
+            OnnxTensor.createTensor(env, Array(1) { ctxMask }).use { maskT ->
+                OnnxTensor.createTensor(env, FloatBuffer.wrap(preset.speakerEmb), spkShape).use { spkT ->
+                    OnnxTensor.createTensor(env, FloatBuffer.wrap(preset.style), styleShape).use { styleT ->
+                        val logS = predictLogDurationWithTensors(ctxT, maskT, spkT)
 
-            val tVal = floatArrayOf(tg[i].toFloat())
-            val v = runVectorEstimator(
-                x = x,
-                xShape = latentShape,
-                tVal = tVal,
-                ctx = ctxData,
-                ctxShape = ctxShape,
-                ctxMask = ctxMask,
-                spk = preset.speakerEmb,
-                spkShape = spkShape,
-                style = preset.style,
-                styleShape = styleShape
-            )
+                        val effectiveSpeed = maxOf(speed.toDouble(), 0.5)
+                        val secs = minOf(exp(logS.toDouble()) / effectiveSpeed, MAX_CHUNK_SECONDS)
+                        val tFrames = maxOf(MIN_FRAMES, (secs * config.flowFps).roundToInt())
 
-            if (closed || isCancelled()) throw CancellationException("VieNeu synthesis cancelled.")
+                        val latentSize = LATENT_CHANNELS * tFrames
+                        val x = FloatArray(latentSize)
+                        val rng = Random()
+                        for (i in x.indices) {
+                            x[i] = rng.nextGaussian().toFloat()
+                        }
 
-            val vu = runVectorEstimator(
-                x = x,
-                xShape = latentShape,
-                tVal = tVal,
-                ctx = nullCtx,
-                ctxShape = nullCtxShape,
-                ctxMask = nullMask,
-                spk = nullSpk,
-                spkShape = nullSpkShape,
-                style = nullStyle,
-                styleShape = nullStyleShape
-            )
+                        val n = maxOf(1, quality.steps)
+                        val sway = quality.sway.toDouble()
+                        val tg = DoubleArray(n + 1) { idx ->
+                            val u = idx.toDouble() / n.toDouble()
+                            u + sway * (cos(PI / 2.0 * u) - 1.0 + u)
+                        }
 
-            val dt = (tg[i + 1] - tg[i]).toFloat()
-            for (k in x.indices) {
-                val guided = vu[k] + CFG_DEFAULT * (v[k] - vu[k])
-                x[k] += dt * guided
+                        val latentShape = longArrayOf(1L, LATENT_CHANNELS.toLong(), tFrames.toLong())
+                        val tShape = longArrayOf(1L)
+
+                        for (i in 0 until n) {
+                            if (closed || isCancelled()) throw CancellationException("VieNeu synthesis cancelled.")
+
+                            val tVal = floatArrayOf(tg[i].toFloat())
+                            var v: FloatArray
+                            var vu: FloatArray
+                            OnnxTensor.createTensor(env, FloatBuffer.wrap(x), latentShape).use { xT ->
+                                OnnxTensor.createTensor(env, FloatBuffer.wrap(tVal), tShape).use { tT ->
+                                    v = runVectorEstimatorWithTensors(
+                                        xT = xT,
+                                        tT = tT,
+                                        ctxT = ctxT,
+                                        maskT = maskT,
+                                        spkT = spkT,
+                                        styleT = styleT
+                                    )
+                                    if (closed || isCancelled()) throw CancellationException("VieNeu synthesis cancelled.")
+                                    vu = runVectorEstimatorWithTensors(
+                                        xT = xT,
+                                        tT = tT,
+                                        ctxT = nullCtxT,
+                                        maskT = nullMaskT,
+                                        spkT = nullSpkT,
+                                        styleT = nullStyleT
+                                    )
+                                }
+                            }
+
+                            val dt = (tg[i + 1] - tg[i]).toFloat()
+                            for (k in x.indices) {
+                                val guided = vu[k] + CFG_DEFAULT * (v[k] - vu[k])
+                                x[k] += dt * guided
+                            }
+                        }
+
+                        if (closed || isCancelled()) throw CancellationException("VieNeu synthesis cancelled.")
+
+                        val rawWav = decodeCodec(x, latentShape)
+                        for (k in rawWav.indices) {
+                            val s = rawWav[k]
+                            rawWav[k] = if (s.isNaN()) 0f else s.coerceIn(-1.0f, 1.0f)
+                        }
+                        return@synchronized VieNeuAudioPost.trimAndFade(rawWav, config.sampleRate)
+                    }
+                }
             }
         }
-
-        if (closed || isCancelled()) throw CancellationException("VieNeu synthesis cancelled.")
-
-        val rawWav = decodeCodec(x, latentShape)
-        for (k in rawWav.indices) {
-            val s = rawWav[k]
-            rawWav[k] = if (s.isNaN()) 0f else s.coerceIn(-1.0f, 1.0f)
-        }
-        VieNeuAudioPost.trimAndFade(rawWav, config.sampleRate)
     }
 
     override fun close() {
         closed = true
         synchronized(inferenceLock) {
+            runCatching { nullCtxT.close() }
+            runCatching { nullMaskT.close() }
+            runCatching { nullSpkT.close() }
+            runCatching { nullStyleT.close() }
             runCatching { textEncoder.close() }
             runCatching { durationPredictor.close() }
             runCatching { vectorEstimator.close() }
@@ -272,65 +310,42 @@ class VieNeuOnnxSynthesizer(private val modelDir: File) : ChunkSynthesizer {
         }
     }
 
-    private fun predictLogDuration(
-        ctx: FloatArray,
-        ctxShape: LongArray,
-        ctxMask: BooleanArray,
-        spk: FloatArray
+    private fun predictLogDurationWithTensors(
+        ctxT: OnnxTensor,
+        maskT: OnnxTensor,
+        spkT: OnnxTensor
     ): Float {
-        OnnxTensor.createTensor(env, FloatBuffer.wrap(ctx), ctxShape).use { ctxT ->
-            OnnxTensor.createTensor(env, Array(1) { ctxMask }).use { maskT ->
-                OnnxTensor.createTensor(env, FloatBuffer.wrap(spk), longArrayOf(1L, spk.size.toLong())).use { spkT ->
-                    durationPredictor.run(
-                        mapOf("ctx" to ctxT, "ctx_mask" to maskT, "spk" to spkT)
-                    ).use { res ->
-                        val out = res[0] as OnnxTensor
-                        return out.floatBuffer.get(0)
-                    }
-                }
-            }
+        durationPredictor.run(
+            mapOf("ctx" to ctxT, "ctx_mask" to maskT, "spk" to spkT)
+        ).use { res ->
+            val out = res[0] as OnnxTensor
+            return out.floatBuffer.get(0)
         }
     }
 
-    private fun runVectorEstimator(
-        x: FloatArray,
-        xShape: LongArray,
-        tVal: FloatArray,
-        ctx: FloatArray,
-        ctxShape: LongArray,
-        ctxMask: BooleanArray,
-        spk: FloatArray,
-        spkShape: LongArray,
-        style: FloatArray,
-        styleShape: LongArray
+    private fun runVectorEstimatorWithTensors(
+        xT: OnnxTensor,
+        tT: OnnxTensor,
+        ctxT: OnnxTensor,
+        maskT: OnnxTensor,
+        spkT: OnnxTensor,
+        styleT: OnnxTensor
     ): FloatArray {
-        OnnxTensor.createTensor(env, FloatBuffer.wrap(x), xShape).use { xT ->
-            OnnxTensor.createTensor(env, FloatBuffer.wrap(tVal), longArrayOf(1L)).use { tT ->
-                OnnxTensor.createTensor(env, FloatBuffer.wrap(ctx), ctxShape).use { ctxT ->
-                    OnnxTensor.createTensor(env, Array(1) { ctxMask }).use { maskT ->
-                        OnnxTensor.createTensor(env, FloatBuffer.wrap(spk), spkShape).use { spkT ->
-                            OnnxTensor.createTensor(env, FloatBuffer.wrap(style), styleShape).use { styleT ->
-                                vectorEstimator.run(
-                                    mapOf(
-                                        "x" to xT,
-                                        "t" to tT,
-                                        "ctx" to ctxT,
-                                        "ctx_mask" to maskT,
-                                        "spk" to spkT,
-                                        "style" to styleT
-                                    )
-                                ).use { res ->
-                                    val out = res[0] as OnnxTensor
-                                    val buf = out.floatBuffer
-                                    val arr = FloatArray(buf.remaining())
-                                    buf.get(arr)
-                                    return arr
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+        vectorEstimator.run(
+            mapOf(
+                "x" to xT,
+                "t" to tT,
+                "ctx" to ctxT,
+                "ctx_mask" to maskT,
+                "spk" to spkT,
+                "style" to styleT
+            )
+        ).use { res ->
+            val out = res[0] as OnnxTensor
+            val buf = out.floatBuffer
+            val arr = FloatArray(buf.remaining())
+            buf.get(arr)
+            return arr
         }
     }
 

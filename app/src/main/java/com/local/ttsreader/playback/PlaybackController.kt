@@ -1,6 +1,7 @@
 package com.local.ttsreader.playback
 
 import android.content.ComponentCallbacks2
+import android.os.SystemClock
 import com.local.ttsreader.data.db.AppDatabase
 import com.local.ttsreader.data.db.ChapterEntity
 import com.local.ttsreader.data.db.EngineId
@@ -12,6 +13,7 @@ import com.local.ttsreader.data.prefs.VieNeuQuality
 import com.local.ttsreader.diag.AppLogger
 import com.local.ttsreader.text.PronunciationProcessor
 import com.local.ttsreader.tts.GapType
+import com.local.ttsreader.tts.PiperVitsTtsEngine
 import com.local.ttsreader.tts.SpeakParams
 import com.local.ttsreader.tts.TtsEngine
 import com.local.ttsreader.tts.VieNeuNanoTtsEngine
@@ -43,16 +45,27 @@ class PlaybackController(
     private val settingsRepo: SettingsRepository,
     private val androidEngine: TtsEngine,
     private val vieNeuEngine: TtsEngine,
+    private val piperEngine: TtsEngine? = null,
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate),
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
-    private val clockMs: () -> Long = { System.currentTimeMillis() }
+    private val clockMs: () -> Long = { System.currentTimeMillis() },
+    private val elapsedClockMs: () -> Long = { SystemClock.elapsedRealtime() }
 ) {
+    private class LruChapterCache(
+        private val maxEntries: Int = MAX_CACHED_CHAPTERS
+    ) : LinkedHashMap<Int, List<SentenceEntity>>(maxEntries + 1, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, List<SentenceEntity>>?): Boolean =
+            size > maxEntries
+    }
+
     private data class LoadedSession(
         val documentId: Long,
         val documentTitle: String,
         val chapters: List<ChapterEntity>,
+        val totalSentencesInDocument: Int,
+        val totalChars: Int,
         val isQuickReadSession: Boolean,
-        val chapterCache: MutableMap<Int, List<SentenceEntity>> = mutableMapOf()
+        val chapterCache: MutableMap<Int, List<SentenceEntity>> = LruChapterCache()
     )
 
     private data class ResolvedVoice(
@@ -70,6 +83,7 @@ class PlaybackController(
         val documentId: Long,
         val chapterIndex: Int,
         val sentenceIndex: Int,
+        val globalSentenceIndex: Int,
         val timestampMs: Long
     )
 
@@ -89,6 +103,9 @@ class PlaybackController(
     private var desiredPlaying = false
 
     @Volatile
+    private var pendingSleepPause = false
+
+    @Volatile
     private var activePlaybackJob: Job? = null
 
     @Volatile
@@ -96,7 +113,7 @@ class PlaybackController(
 
     private var activeSession: LoadedSession? = null
 
-    private val sleepTimerManager = SleepTimerManager(scope) {
+    private val sleepTimerManager = SleepTimerManager(scope, elapsedClockMs) {
         handleSleepTimerExpired()
     }
 
@@ -115,10 +132,11 @@ class PlaybackController(
     private val progressWriterJob = scope.launch(ioDispatcher) {
         for (write in progressChannel) {
             runCatching {
-                db.documentDao().updateProgress(
+                db.documentDao().updateProgressWithGlobal(
                     documentId = write.documentId,
                     chapterIndex = write.chapterIndex,
                     sentenceIndex = write.sentenceIndex,
+                    globalSentenceIndex = write.globalSentenceIndex,
                     lastOpenedAt = write.timestampMs
                 )
             }
@@ -198,6 +216,7 @@ class PlaybackController(
             targetSent = if (sentences.isEmpty()) 0 else targetSent.coerceIn(0, sentences.lastIndex)
 
             val resolved = resolveVoice(doc.preferredEngineId, doc.preferredVoiceId, appSettings)
+            val globalSent = computeGlobalSentenceIndex(session.chapters, targetChap, targetSent)
             _state.update {
                 it.copy(
                     chapterIndex = targetChap,
@@ -205,6 +224,9 @@ class PlaybackController(
                     totalChapters = session.chapters.size,
                     sentenceIndex = targetSent,
                     totalSentencesInChapter = sentences.size,
+                    globalSentenceIndex = globalSent,
+                    totalSentencesInDocument = session.totalSentencesInDocument,
+                    totalChars = session.totalChars,
                     currentSentenceText = sentences.getOrNull(targetSent)?.text.orEmpty(),
                     activeEngine = resolved.engine,
                     activeVoiceId = resolved.voiceId,
@@ -385,8 +407,69 @@ class PlaybackController(
     }
 
     fun setSleepTimer(mode: SleepTimerMode) {
+        pendingSleepPause = false
         sleepTimerManager.setMode(mode)
         _state.update { it.copy(sleepTimer = sleepTimerManager.mode.value) }
+    }
+
+    fun extendSleepTimer(extraMs: Long) {
+        pendingSleepPause = false
+        sleepTimerManager.extendBy(extraMs)
+        _state.update { it.copy(sleepTimer = sleepTimerManager.mode.value) }
+    }
+
+    fun restoreLastSessionIfIdle() {
+        if (released || _state.value.documentId != null || desiredPlaying) return
+        scope.launch {
+            if (released || _state.value.documentId != null || desiredPlaying) return@launch
+            val doc = withContext(ioDispatcher) { db.documentDao().getMostRecentActiveDocument() } ?: return@launch
+            val chapters = withContext(ioDispatcher) { db.documentDao().getChapters(doc.id) }
+            if (chapters.isEmpty()) return@launch
+            if (released || _state.value.documentId != null || desiredPlaying) return@launch
+
+            val totalSents = doc.totalSentences.takeIf { it > 0 } ?: chapters.sumOf { it.sentenceCount }
+            val session = LoadedSession(
+                documentId = doc.id,
+                documentTitle = doc.title,
+                chapters = chapters,
+                totalSentencesInDocument = totalSents,
+                totalChars = doc.totalChars,
+                isQuickReadSession = false
+            )
+            val startChap = doc.currentChapterIndex.coerceIn(0, chapters.lastIndex)
+            val sentences = getChapterSentences(session, startChap)
+            if (released || _state.value.documentId != null || desiredPlaying) return@launch
+            val startSent = if (sentences.isEmpty()) 0 else doc.currentSentenceIndex.coerceIn(0, sentences.lastIndex)
+            val appSettings = settingsRepo.settings.first()
+            if (released || _state.value.documentId != null || desiredPlaying) return@launch
+
+            val resolved = resolveVoice(doc.preferredEngineId, doc.preferredVoiceId, appSettings)
+            activeSession = session
+            _state.update {
+                if (it.documentId != null || desiredPlaying) return@update it
+                it.copy(
+                    documentId = doc.id,
+                    documentTitle = doc.title,
+                    chapterIndex = startChap,
+                    chapterTitle = chapters[startChap].title,
+                    totalChapters = chapters.size,
+                    sentenceIndex = startSent,
+                    totalSentencesInChapter = sentences.size,
+                    globalSentenceIndex = computeGlobalSentenceIndex(chapters, startChap, startSent),
+                    totalSentencesInDocument = totalSents,
+                    totalChars = doc.totalChars,
+                    currentSentenceText = sentences.getOrNull(startSent)?.text.orEmpty(),
+                    isPlaying = false,
+                    isQuickReadSession = false,
+                    activeEngine = resolved.engine,
+                    activeVoiceId = resolved.voiceId,
+                    speed = appSettings.speechSpeed,
+                    vieNeuQuality = appSettings.vieNeuQuality,
+                    errorMessage = resolved.warningMessage
+                )
+            }
+            AppLogger.i("Playback", "Restored last session doc=${doc.id} chap=$startChap sent=$startSent")
+        }
     }
 
     fun clearDocumentIfActive(documentId: Long) {
@@ -424,17 +507,25 @@ class PlaybackController(
 
     fun onTrimMemory() {
         (vieNeuEngine as? VieNeuNanoTtsEngine)?.onTrimMemory()
+        (piperEngine as? PiperVitsTtsEngine)?.onTrimMemory()
     }
 
     fun onTrimMemory(level: Int) {
         val playing = _state.value.isPlaying
         val action = resolveTtsMemoryTrimAction(level, playing)
         AppLogger.i("Playback", "onTrimMemory level=$level playing=$playing action=$action")
-        val vieNeu = vieNeuEngine as? VieNeuNanoTtsEngine ?: return
+        val vieNeu = vieNeuEngine as? VieNeuNanoTtsEngine
+        val piper = piperEngine as? PiperVitsTtsEngine
         when (action) {
             MemoryTrimAction.NONE -> Unit
-            MemoryTrimAction.CLEAR_PREFETCH_ONLY -> vieNeu.clearPrefetchCache()
-            MemoryTrimAction.UNLOAD_ALL -> vieNeu.onTrimMemory()
+            MemoryTrimAction.CLEAR_PREFETCH_ONLY -> {
+                vieNeu?.clearPrefetchCache()
+                piper?.clearPrefetchCache()
+            }
+            MemoryTrimAction.UNLOAD_ALL -> {
+                vieNeu?.onTrimMemory()
+                piper?.onTrimMemory()
+            }
         }
     }
 
@@ -457,6 +548,7 @@ class PlaybackController(
         commandProcessorJob.cancel()
         androidEngine.release()
         vieNeuEngine.release()
+        piperEngine?.release()
     }
 
     private fun selectChapterRelative(delta: Int) {
@@ -476,6 +568,7 @@ class PlaybackController(
     ) {
         synchronized(dispatchLock) {
             if (released) return
+            pendingSleepPause = false
             if (playing != null) {
                 desiredPlaying = playing
                 if (!playing) {
@@ -493,7 +586,12 @@ class PlaybackController(
     private fun isLatestGen(cmdGen: Long): Boolean = !released && cmdGen == commandGeneration.get()
 
     private fun handleSleepTimerExpired() {
-        pause()
+        if (activeEngineRunning != null && desiredPlaying) {
+            pendingSleepPause = true
+            AppLogger.i("Playback", "Sleep timer expired mid-sentence; waiting for sentence completion")
+        } else {
+            pause()
+        }
     }
 
     private suspend fun startDocumentInternal(
@@ -538,10 +636,13 @@ class PlaybackController(
         }
 
         if (!isLatestGen(cmdGen)) return
+        val totalSents = doc.totalSentences.takeIf { it > 0 } ?: chapters.sumOf { it.sentenceCount }
         val session = LoadedSession(
             documentId = doc.id,
             documentTitle = doc.title,
             chapters = chapters,
+            totalSentencesInDocument = totalSents,
+            totalChars = doc.totalChars,
             isQuickReadSession = isQuickRead
         )
         activeSession = session
@@ -552,7 +653,7 @@ class PlaybackController(
             if (doc.isCompleted) {
                 withContext(ioDispatcher + NonCancellable) {
                     db.documentDao().markCompleted(doc.id, false)
-                    db.documentDao().updateProgress(doc.id, 0, 0, clockMs())
+                    db.documentDao().updateProgressWithGlobal(doc.id, 0, 0, 0, clockMs())
                 }
             } else {
                 startChap = doc.currentChapterIndex.coerceIn(0, chapters.lastIndex)
@@ -562,8 +663,9 @@ class PlaybackController(
                 } else {
                     doc.currentSentenceIndex.coerceIn(0, chapterSentences.lastIndex)
                 }
+                val globalSent = computeGlobalSentenceIndex(chapters, startChap, startSent)
                 withContext(ioDispatcher + NonCancellable) {
-                    db.documentDao().updateProgress(doc.id, startChap, startSent, clockMs())
+                    db.documentDao().updateProgressWithGlobal(doc.id, startChap, startSent, globalSent, clockMs())
                 }
             }
         }
@@ -572,6 +674,7 @@ class PlaybackController(
         val appSettings = settingsRepo.settings.first()
         val resolved = resolveVoice(doc.preferredEngineId, doc.preferredVoiceId, appSettings)
         val shouldStart = isLatestGen(cmdGen) && desiredPlaying
+        val globalSent = computeGlobalSentenceIndex(chapters, startChap, startSent)
 
         _state.update {
             it.copy(
@@ -582,6 +685,9 @@ class PlaybackController(
                 totalChapters = chapters.size,
                 sentenceIndex = startSent,
                 totalSentencesInChapter = sentences.size,
+                globalSentenceIndex = globalSent,
+                totalSentencesInDocument = totalSents,
+                totalChars = doc.totalChars,
                 currentSentenceText = sentences.getOrNull(startSent)?.text.orEmpty(),
                 isPlaying = shouldStart,
                 isQuickReadSession = isQuickRead,
@@ -606,6 +712,7 @@ class PlaybackController(
         cmdGen: Long
     ) {
         val clampedSent = if (sentences.isEmpty()) 0 else targetSentence.coerceIn(0, sentences.lastIndex)
+        val globalSent = computeGlobalSentenceIndex(session.chapters, targetChapter, clampedSent)
         _state.update {
             it.copy(
                 chapterIndex = targetChapter,
@@ -613,13 +720,22 @@ class PlaybackController(
                 totalChapters = session.chapters.size,
                 sentenceIndex = clampedSent,
                 totalSentencesInChapter = sentences.size,
+                globalSentenceIndex = globalSent,
+                totalSentencesInDocument = session.totalSentencesInDocument,
+                totalChars = session.totalChars,
                 currentSentenceText = sentences.getOrNull(clampedSent)?.text.orEmpty(),
                 isPlaying = desiredPlaying
             )
         }
         if (!session.isQuickReadSession) {
             withContext(ioDispatcher + NonCancellable) {
-                db.documentDao().updateProgress(session.documentId, targetChapter, clampedSent, clockMs())
+                db.documentDao().updateProgressWithGlobal(
+                    session.documentId,
+                    targetChapter,
+                    clampedSent,
+                    globalSent,
+                    clockMs()
+                )
             }
         }
         if (isLatestGen(cmdGen) && desiredPlaying) {
@@ -634,7 +750,11 @@ class PlaybackController(
         gen: Long
     ) {
         val snapshot = _state.value
-        val engine = if (snapshot.activeEngine == EngineId.VIENEU_NANO) vieNeuEngine else androidEngine
+        val engine = when (snapshot.activeEngine) {
+            EngineId.VIENEU_NANO -> vieNeuEngine
+            EngineId.PIPER_VITS -> piperEngine ?: androidEngine
+            EngineId.ANDROID_TTS -> androidEngine
+        }
         val speakParams = SpeakParams(
             voiceId = snapshot.activeVoiceId,
             speed = snapshot.speed,
@@ -666,6 +786,7 @@ class PlaybackController(
                     }
 
                     val sentence = sentences[sIdx]
+                    val currentGlobal = computeGlobalSentenceIndex(session.chapters, cIdx, sIdx)
                     _state.update {
                         it.copy(
                             chapterIndex = cIdx,
@@ -673,6 +794,9 @@ class PlaybackController(
                             totalChapters = session.chapters.size,
                             sentenceIndex = sIdx,
                             totalSentencesInChapter = sentences.size,
+                            globalSentenceIndex = currentGlobal,
+                            totalSentencesInDocument = session.totalSentencesInDocument,
+                            totalChars = session.totalChars,
                             currentSentenceText = sentence.text,
                             isPlaying = true
                         )
@@ -683,6 +807,7 @@ class PlaybackController(
                                 documentId = session.documentId,
                                 chapterIndex = cIdx,
                                 sentenceIndex = sIdx,
+                                globalSentenceIndex = currentGlobal,
                                 timestampMs = clockMs()
                             )
                         )
@@ -721,6 +846,73 @@ class PlaybackController(
 
                     ensureActive()
                     if (gen != commandGeneration.get()) return@launch
+
+                    if (pendingSleepPause) {
+                        pendingSleepPause = false
+                        desiredPlaying = false
+                        AppLogger.i("Playback", "Sleep timer paused cleanly after sentence chap=$cIdx sent=$sIdx")
+                        if (sIdx + 1 < sentences.size) {
+                            val nextSent = sIdx + 1
+                            val nextGlobal = computeGlobalSentenceIndex(session.chapters, cIdx, nextSent)
+                            _state.update {
+                                it.copy(
+                                    sentenceIndex = nextSent,
+                                    globalSentenceIndex = nextGlobal,
+                                    currentSentenceText = sentences[nextSent].text,
+                                    isPlaying = false
+                                )
+                            }
+                            if (!session.isQuickReadSession) {
+                                withContext(ioDispatcher + NonCancellable) {
+                                    db.documentDao().updateProgressWithGlobal(
+                                        session.documentId,
+                                        cIdx,
+                                        nextSent,
+                                        nextGlobal,
+                                        clockMs()
+                                    )
+                                }
+                            }
+                        } else {
+                            val nextChap = ((cIdx + 1) until session.chapters.size).firstOrNull { idx ->
+                                getChapterSentences(session, idx).isNotEmpty()
+                            }
+                            if (nextChap != null) {
+                                val nextSentences = getChapterSentences(session, nextChap)
+                                val nextGlobal = computeGlobalSentenceIndex(session.chapters, nextChap, 0)
+                                _state.update {
+                                    it.copy(
+                                        chapterIndex = nextChap,
+                                        chapterTitle = session.chapters[nextChap].title,
+                                        sentenceIndex = 0,
+                                        totalSentencesInChapter = nextSentences.size,
+                                        globalSentenceIndex = nextGlobal,
+                                        currentSentenceText = nextSentences.firstOrNull()?.text.orEmpty(),
+                                        isPlaying = false
+                                    )
+                                }
+                                if (!session.isQuickReadSession) {
+                                    withContext(ioDispatcher + NonCancellable) {
+                                        db.documentDao().updateProgressWithGlobal(
+                                            session.documentId,
+                                            nextChap,
+                                            0,
+                                            nextGlobal,
+                                            clockMs()
+                                        )
+                                    }
+                                }
+                            } else {
+                                _state.update { it.copy(isPlaying = false) }
+                                if (!session.isQuickReadSession) {
+                                    withContext(ioDispatcher + NonCancellable) {
+                                        db.documentDao().markCompleted(session.documentId, true)
+                                    }
+                                }
+                            }
+                        }
+                        return@launch
+                    }
 
                     if (sIdx + 1 < sentences.size) {
                         sIdx++
@@ -773,10 +965,17 @@ class PlaybackController(
         val nextChapterIdx = ((completedChapterIndex + 1) until session.chapters.size).firstOrNull { idx ->
             getChapterSentences(session, idx).isNotEmpty()
         }
+        val nextGlobal = nextChapterIdx?.let { computeGlobalSentenceIndex(session.chapters, it, 0) } ?: 0
         if (!session.isQuickReadSession) {
             withContext(ioDispatcher + NonCancellable) {
                 if (nextChapterIdx != null) {
-                    db.documentDao().updateProgress(session.documentId, nextChapterIdx, 0, clockMs())
+                    db.documentDao().updateProgressWithGlobal(
+                        session.documentId,
+                        nextChapterIdx,
+                        0,
+                        nextGlobal,
+                        clockMs()
+                    )
                 } else {
                     db.documentDao().markCompleted(session.documentId, true)
                 }
@@ -791,6 +990,7 @@ class PlaybackController(
                     chapterTitle = nextChapter.title,
                     sentenceIndex = 0,
                     totalSentencesInChapter = nextSentences.size,
+                    globalSentenceIndex = nextGlobal,
                     currentSentenceText = nextSentences.firstOrNull()?.text.orEmpty(),
                     isPlaying = false
                 )
@@ -846,11 +1046,15 @@ class PlaybackController(
         val s = _state.value
         val docId = s.documentId ?: return
         if (s.isQuickReadSession) return
+        val globalSent = activeSession?.let {
+            computeGlobalSentenceIndex(it.chapters, s.chapterIndex, s.sentenceIndex)
+        } ?: s.globalSentenceIndex
         withContext(ioDispatcher + NonCancellable) {
-            db.documentDao().updateProgress(
+            db.documentDao().updateProgressWithGlobal(
                 documentId = docId,
                 chapterIndex = s.chapterIndex,
                 sentenceIndex = s.sentenceIndex,
+                globalSentenceIndex = globalSent,
                 lastOpenedAt = clockMs()
             )
         }
@@ -864,12 +1068,27 @@ class PlaybackController(
         val doc = withContext(ioDispatcher) { db.documentDao().getDocumentById(documentId) } ?: return null
         val chapters = withContext(ioDispatcher) { db.documentDao().getChapters(documentId) }
         if (chapters.isEmpty()) return null
+        val totalSents = doc.totalSentences.takeIf { it > 0 } ?: chapters.sumOf { it.sentenceCount }
         return LoadedSession(
             documentId = doc.id,
             documentTitle = doc.title,
             chapters = chapters,
+            totalSentencesInDocument = totalSents,
+            totalChars = doc.totalChars,
             isQuickReadSession = isQuickRead
         ).also { activeSession = it }
+    }
+
+    private fun computeGlobalSentenceIndex(
+        chapters: List<ChapterEntity>,
+        chapterIndex: Int,
+        sentenceIndex: Int
+    ): Int {
+        var prior = 0
+        for (i in 0 until minOf(chapterIndex, chapters.size)) {
+            prior += chapters[i].sentenceCount
+        }
+        return prior + sentenceIndex.coerceAtLeast(0)
     }
 
     private suspend fun getChapterSentences(session: LoadedSession, chapterIndex: Int): List<SentenceEntity> {
@@ -915,6 +1134,7 @@ class PlaybackController(
         val defaultVoiceForEngine = when (requestedEngine) {
             EngineId.ANDROID_TTS -> settings.defaultAndroidVoice
             EngineId.VIENEU_NANO -> settings.defaultVieNeuVoice
+            EngineId.PIPER_VITS -> settings.defaultPiperVoice
         }
         val requestedVoice = preferredVoice ?: defaultVoiceForEngine
 
@@ -926,6 +1146,14 @@ class PlaybackController(
                 warningMessage = VIENEU_NOT_READY_WARNING
             )
         }
+        if (requestedEngine == EngineId.PIPER_VITS && piperEngine?.isReady() != true) {
+            AppLogger.w("Playback", "Piper model not ready -> fallback to Android TTS")
+            return ResolvedVoice(
+                engine = EngineId.ANDROID_TTS,
+                voiceId = settings.defaultAndroidVoice,
+                warningMessage = PIPER_NOT_READY_WARNING
+            )
+        }
         return ResolvedVoice(
             engine = requestedEngine,
             voiceId = requestedVoice,
@@ -935,8 +1163,11 @@ class PlaybackController(
 
     companion object {
         private const val MAX_PREFETCH = 3
+        private const val MAX_CACHED_CHAPTERS = 5
         const val VIENEU_NOT_READY_WARNING =
             "Model VieNeu chưa sẵn sàng — đang phát tạm bằng Android TTS."
+        const val PIPER_NOT_READY_WARNING =
+            "Gói giọng Piper chưa sẵn sàng — đang phát tạm bằng Android TTS."
     }
 }
 

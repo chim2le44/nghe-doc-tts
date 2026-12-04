@@ -24,7 +24,12 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
         }
     }
 
@@ -50,6 +55,12 @@ android {
 
     testOptions {
         unitTests.isIncludeAndroidResources = true
+    }
+
+    packaging {
+        jniLibs {
+            excludes += listOf("lib/x86/**", "lib/x86_64/**", "lib/armeabi-v7a/**")
+        }
     }
 }
 
@@ -82,6 +93,8 @@ dependencies {
     implementation(libs.readability4j)
     implementation(libs.pdfbox.android)
     implementation(libs.onnxruntime.android)
+    implementation(files("libs/sherpa-onnx-static-link-onnxruntime-2.0.3.aar"))
+    implementation(libs.commons.compress)
     implementation(libs.kotlinx.coroutines.android)
 
     testImplementation(libs.junit)

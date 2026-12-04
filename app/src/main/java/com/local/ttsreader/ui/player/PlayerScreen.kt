@@ -29,6 +29,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.LastPage
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Bedtime
 import androidx.compose.material.icons.filled.Check
@@ -39,6 +40,7 @@ import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material.icons.filled.Speed
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
@@ -48,6 +50,7 @@ import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
@@ -57,6 +60,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -79,15 +83,20 @@ import com.local.ttsreader.data.db.ChapterEntity
 import com.local.ttsreader.data.db.EngineId
 import com.local.ttsreader.data.db.SentenceEntity
 import com.local.ttsreader.data.prefs.VieNeuQuality
+import com.local.ttsreader.playback.ListeningTimeEstimator
+import com.local.ttsreader.playback.PlaybackUiState
 import com.local.ttsreader.playback.SleepTimerMode
 import com.local.ttsreader.playback.TtsPlaybackService
 import com.local.ttsreader.tts.ModelDownloadState
+import com.local.ttsreader.tts.SpeakParams
 import com.local.ttsreader.tts.VoiceInfo
 import com.local.ttsreader.ui.components.TactileCard
 import com.local.ttsreader.ui.components.TactilePillSurface
 import java.util.Locale
 import kotlin.math.roundToInt
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -98,6 +107,8 @@ private enum class PlayerModalSheet {
     SLEEP_TIMER,
     VOICE_AND_QUALITY
 }
+
+private const val VOICE_SAMPLE_PHRASE = "Xin chào, đây là giọng đọc thử của ứng dụng Nghe Đọc."
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -161,7 +172,8 @@ fun PlayerScreen(
         if (autoScrollEnabled && activeListIndex in sentences.indices) {
             isProgrammaticScroll = true
             try {
-                listState.animateScrollToItem(activeListIndex)
+                val offset = if (activeListIndex > 0) -160 else 0
+                listState.animateScrollToItem(activeListIndex, scrollOffset = offset)
             } finally {
                 isProgrammaticScroll = false
             }
@@ -169,10 +181,10 @@ fun PlayerScreen(
     }
 
     val engineChipLabel = remember(playbackState.activeEngine, playbackState.activeVoiceId) {
-        if (playbackState.activeEngine == EngineId.VIENEU_NANO) {
-            "VieNeu: ${playbackState.activeVoiceId ?: "Mặc định"}"
-        } else {
-            "Android TTS"
+        when (playbackState.activeEngine) {
+            EngineId.VIENEU_NANO -> "VieNeu: ${playbackState.activeVoiceId ?: "Mặc định"}"
+            EngineId.PIPER_VITS -> "Piper: ${playbackState.activeVoiceId ?: "Mặc định"}"
+            EngineId.ANDROID_TTS -> "Android TTS"
         }
     }
 
@@ -337,7 +349,8 @@ fun PlayerScreen(
                                 scope.launch {
                                     isProgrammaticScroll = true
                                     try {
-                                        listState.animateScrollToItem(activeListIndex)
+                                        val offset = if (activeListIndex > 0) -160 else 0
+                                        listState.animateScrollToItem(activeListIndex, scrollOffset = offset)
                                     } finally {
                                         isProgrammaticScroll = false
                                     }
@@ -362,13 +375,7 @@ fun PlayerScreen(
             }
 
             PlayerBottomControls(
-                sentenceIndex = playbackState.sentenceIndex,
-                totalSentencesInChapter = playbackState.totalSentencesInChapter,
-                chapterIndex = playbackState.chapterIndex,
-                totalChapters = playbackState.totalChapters,
-                isPlaying = playbackState.isPlaying,
-                speed = playbackState.speed,
-                sleepTimer = playbackState.sleepTimer,
+                playbackState = playbackState,
                 enabled = docId != null,
                 onSeekSentence = { target ->
                     controller.seekToSentence(target)
@@ -408,6 +415,9 @@ fun PlayerScreen(
 
     when (activeSheet) {
         PlayerModalSheet.CHAPTERS -> {
+            val chapterListState = rememberLazyListState(
+                initialFirstVisibleItemIndex = playbackState.chapterIndex.coerceIn(0, (chapters.size - 1).coerceAtLeast(0))
+            )
             ModalBottomSheet(onDismissRequest = { activeSheet = null }) {
                 Column(
                     modifier = Modifier
@@ -419,7 +429,10 @@ fun PlayerScreen(
                         style = MaterialTheme.typography.titleLarge,
                         modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
                     )
-                    LazyColumn(modifier = Modifier.heightIn(max = 400.dp)) {
+                    LazyColumn(
+                        state = chapterListState,
+                        modifier = Modifier.heightIn(max = 400.dp)
+                    ) {
                         items(chapters, key = { it.id }) { chapter ->
                             val selected = chapter.chapterIndex == playbackState.chapterIndex
                             ListItem(
@@ -427,13 +440,18 @@ fun PlayerScreen(
                                 headlineContent = {
                                     Text(
                                         text = chapter.title,
-                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
+                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                        color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
                                     )
                                 },
                                 supportingContent = { Text("${chapter.sentenceCount} câu") },
                                 trailingContent = {
                                     if (selected) {
-                                        Icon(Icons.Default.Check, contentDescription = "Đang chọn")
+                                        Icon(
+                                            Icons.Default.Check,
+                                            contentDescription = "Đang chọn",
+                                            tint = MaterialTheme.colorScheme.primary
+                                        )
                                     }
                                 },
                                 modifier = Modifier.clickable {
@@ -503,11 +521,44 @@ fun PlayerScreen(
                         .fillMaxWidth()
                         .padding(bottom = 24.dp)
                 ) {
-                    Text(
-                        text = "Hẹn giờ tắt",
-                        style = MaterialTheme.typography.titleLarge,
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
-                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column {
+                            Text(
+                                text = "Hẹn giờ tắt",
+                                style = MaterialTheme.typography.titleLarge
+                            )
+                            val activeTimerDesc = when (val timer = playbackState.sleepTimer) {
+                                SleepTimerMode.Off -> "Chờ đọc hết câu hiện tại rồi dừng"
+                                is SleepTimerMode.Duration -> "Còn ${formatCountdown(timer.remainingMs)} (dừng sau hết câu)"
+                                SleepTimerMode.EndOfChapter -> "Đang bật: Dừng khi hết chương"
+                            }
+                            Text(
+                                text = activeTimerDesc,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (playbackState.sleepTimer != SleepTimerMode.Off) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                }
+                            )
+                        }
+                        if (playbackState.sleepTimer is SleepTimerMode.Duration) {
+                            OutlinedButton(
+                                onClick = { controller.extendSleepTimer(10 * 60_000L) }
+                            ) {
+                                Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("10 phút")
+                            }
+                        }
+                    }
+
                     val options: List<Pair<String, SleepTimerMode>> = listOf(
                         "Tắt" to SleepTimerMode.Off,
                         "15 phút" to SleepTimerMode.Duration(15 * 60_000L),
@@ -517,9 +568,29 @@ fun PlayerScreen(
                         "Hết chương" to SleepTimerMode.EndOfChapter
                     )
                     options.forEach { (label, mode) ->
+                        val isSelected = when {
+                            mode == SleepTimerMode.Off -> playbackState.sleepTimer == SleepTimerMode.Off
+                            mode == SleepTimerMode.EndOfChapter -> playbackState.sleepTimer == SleepTimerMode.EndOfChapter
+                            else -> false
+                        }
                         ListItem(
                             colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-                            headlineContent = { Text(label) },
+                            headlineContent = {
+                                Text(
+                                    text = label,
+                                    fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                                )
+                            },
+                            trailingContent = {
+                                if (isSelected) {
+                                    Icon(
+                                        Icons.Default.Check,
+                                        contentDescription = "Đang chọn",
+                                        tint = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                            },
                             modifier = Modifier.clickable {
                                 controller.setSleepTimer(mode)
                                 activeSheet = null
@@ -531,12 +602,17 @@ fun PlayerScreen(
         }
 
         PlayerModalSheet.VOICE_AND_QUALITY -> {
+            val piperStates by container.piperModelManager.states.collectAsState()
+            val isPiperReady = piperStates.values.any { it is ModelDownloadState.Ready } ||
+                container.piperTtsEngine.isReady()
             VoiceAndQualitySheet(
                 container = container,
                 currentEngine = playbackState.activeEngine,
                 currentVoiceId = playbackState.activeVoiceId,
                 currentQuality = playbackState.vieNeuQuality,
+                speechSpeed = playbackState.speed,
                 isVieNeuReady = modelState is ModelDownloadState.Ready || container.vieNeuTtsEngine.isReady(),
+                isPiperReady = isPiperReady,
                 onSelectVoice = { engine, voiceId ->
                     controller.setDocumentVoice(engine, voiceId)
                 },
@@ -607,13 +683,7 @@ private fun SentenceRow(
 
 @Composable
 private fun PlayerBottomControls(
-    sentenceIndex: Int,
-    totalSentencesInChapter: Int,
-    chapterIndex: Int,
-    totalChapters: Int,
-    isPlaying: Boolean,
-    speed: Float,
-    sleepTimer: SleepTimerMode,
+    playbackState: PlaybackUiState,
     enabled: Boolean,
     onSeekSentence: (Int) -> Unit,
     onPreviousChapter: () -> Unit,
@@ -625,6 +695,14 @@ private fun PlayerBottomControls(
     onOpenSleepTimer: () -> Unit,
     onOpenVoice: () -> Unit
 ) {
+    val sentenceIndex = playbackState.sentenceIndex
+    val totalSentencesInChapter = playbackState.totalSentencesInChapter
+    val chapterIndex = playbackState.chapterIndex
+    val totalChapters = playbackState.totalChapters
+    val isPlaying = playbackState.isPlaying
+    val speed = playbackState.speed
+    val sleepTimer = playbackState.sleepTimer
+
     val maxIndex = (totalSentencesInChapter - 1).coerceAtLeast(1)
     var dragIndex by remember(sentenceIndex, totalSentencesInChapter) {
         mutableStateOf<Float?>(null)
@@ -634,6 +712,24 @@ private fun PlayerBottomControls(
         sliderValue.roundToInt().coerceIn(0, totalSentencesInChapter - 1) + 1
     } else {
         0
+    }
+
+    val remainingSeconds = remember(
+        playbackState.totalChars,
+        playbackState.totalSentencesInDocument,
+        playbackState.globalSentenceIndex,
+        speed
+    ) {
+        ListeningTimeEstimator.estimateRemainingSeconds(
+            totalChars = playbackState.totalChars,
+            totalSentences = playbackState.totalSentencesInDocument,
+            currentGlobalSentenceIndex = playbackState.globalSentenceIndex,
+            isCompleted = false,
+            speed = speed
+        )
+    }
+    val remainingLabel = remember(remainingSeconds) {
+        ListeningTimeEstimator.formatRemainingTime(remainingSeconds)
     }
 
     val sleepLabel = when (sleepTimer) {
@@ -659,12 +755,18 @@ private fun PlayerBottomControls(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                val sentenceCounter = if (totalSentencesInChapter > 0) {
+                    "Câu $displayedSentenceNumber / $totalSentencesInChapter"
+                } else {
+                    "Câu 0 / 0"
+                }
+                val leftSummary = if (remainingLabel.isNotEmpty()) {
+                    "$sentenceCounter · Còn $remainingLabel"
+                } else {
+                    sentenceCounter
+                }
                 Text(
-                    text = if (totalSentencesInChapter > 0) {
-                        "Câu $displayedSentenceNumber / $totalSentencesInChapter"
-                    } else {
-                        "Câu 0 / 0"
-                    },
+                    text = leftSummary,
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -838,22 +940,80 @@ private fun DockToolChip(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 private fun VoiceAndQualitySheet(
     container: AppContainer,
     currentEngine: EngineId,
     currentVoiceId: String?,
     currentQuality: VieNeuQuality,
+    speechSpeed: Float,
     isVieNeuReady: Boolean,
+    isPiperReady: Boolean,
     onSelectVoice: (EngineId, String?) -> Unit,
     onSelectQuality: (VieNeuQuality) -> Unit,
     onDismiss: () -> Unit
 ) {
+    val scope = rememberCoroutineScope()
     var selectedEngine by remember(currentEngine) { mutableStateOf(currentEngine) }
     var voices by remember { mutableStateOf<List<VoiceInfo>>(emptyList()) }
+    var previewingVoiceId by remember { mutableStateOf<String?>(null) }
+    var previewJob by remember { mutableStateOf<Job?>(null) }
 
-    LaunchedEffect(selectedEngine, isVieNeuReady) {
+    fun stopPreview() {
+        previewJob?.cancel()
+        previewJob = null
+        previewingVoiceId = null
+        container.androidTtsEngine.stop()
+        container.vieNeuTtsEngine.stop()
+        container.piperTtsEngine.stop()
+    }
+
+    fun togglePreview(engineId: EngineId, voiceId: String?) {
+        val targetKey = "${engineId.name}:${voiceId ?: "__default"}"
+        if (previewingVoiceId == targetKey) {
+            stopPreview()
+            return
+        }
+        stopPreview()
+        if (container.playbackController.state.value.isPlaying) {
+            container.playbackController.pause()
+        }
+        previewingVoiceId = targetKey
+        val engine = when (engineId) {
+            EngineId.VIENEU_NANO -> container.vieNeuTtsEngine
+            EngineId.PIPER_VITS -> container.piperTtsEngine
+            EngineId.ANDROID_TTS -> container.androidTtsEngine
+        }
+        previewJob = scope.launch {
+            try {
+                engine.speak(
+                    text = VOICE_SAMPLE_PHRASE,
+                    params = SpeakParams(
+                        voiceId = voiceId,
+                        speed = speechSpeed,
+                        vieNeuQuality = currentQuality
+                    ),
+                    onAudioStart = {}
+                )
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+            } finally {
+                if (previewingVoiceId == targetKey) {
+                    previewingVoiceId = null
+                }
+            }
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            stopPreview()
+        }
+    }
+
+    LaunchedEffect(selectedEngine, isVieNeuReady, isPiperReady) {
         voices = when (selectedEngine) {
             EngineId.ANDROID_TTS -> withContext(Dispatchers.Default) {
                 runCatching { container.androidTtsEngine.listVoices() }.getOrDefault(emptyList())
@@ -861,6 +1021,13 @@ private fun VoiceAndQualitySheet(
             EngineId.VIENEU_NANO -> if (isVieNeuReady) {
                 withContext(Dispatchers.IO) {
                     runCatching { container.vieNeuTtsEngine.listVoices() }.getOrDefault(emptyList())
+                }
+            } else {
+                emptyList()
+            }
+            EngineId.PIPER_VITS -> if (isPiperReady) {
+                withContext(Dispatchers.IO) {
+                    runCatching { container.piperTtsEngine.listVoices() }.getOrDefault(emptyList())
                 }
             } else {
                 emptyList()
@@ -881,7 +1048,7 @@ private fun VoiceAndQualitySheet(
                 style = MaterialTheme.typography.titleLarge
             )
 
-            Row(
+            FlowRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
@@ -892,8 +1059,7 @@ private fun VoiceAndQualitySheet(
                         val nextVoice = if (currentEngine == EngineId.ANDROID_TTS) currentVoiceId else null
                         onSelectVoice(EngineId.ANDROID_TTS, nextVoice)
                     },
-                    label = { Text("Android TTS") },
-                    modifier = Modifier.weight(1f)
+                    label = { Text("Android TTS") }
                 )
                 FilterChip(
                     selected = selectedEngine == EngineId.VIENEU_NANO,
@@ -904,8 +1070,26 @@ private fun VoiceAndQualitySheet(
                             onSelectVoice(EngineId.VIENEU_NANO, nextVoice)
                         }
                     },
-                    label = { Text("VieNeu-TTS-v3-Nano") },
-                    modifier = Modifier.weight(1f)
+                    label = { Text("VieNeu Nano") }
+                )
+                FilterChip(
+                    selected = selectedEngine == EngineId.PIPER_VITS,
+                    onClick = {
+                        selectedEngine = EngineId.PIPER_VITS
+                        if (isPiperReady) {
+                            val nextVoice = if (currentEngine == EngineId.PIPER_VITS) currentVoiceId else null
+                            onSelectVoice(EngineId.PIPER_VITS, nextVoice)
+                        }
+                    },
+                    label = { Text("Piper VITS") }
+                )
+            }
+
+            if (selectedEngine == EngineId.PIPER_VITS && !isPiperReady) {
+                Text(
+                    text = "Chưa tải gói giọng Piper nào. Vui lòng vào Cài đặt → Gói giọng Piper tiếng Việt để tải (15–22 MB/gói).",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.error
                 )
             }
 
@@ -945,6 +1129,7 @@ private fun VoiceAndQualitySheet(
                 if (selectedEngine == EngineId.ANDROID_TTS) {
                     item(key = "__android_default") {
                         val isSelected = currentEngine == EngineId.ANDROID_TTS && currentVoiceId == null
+                        val isPreviewing = previewingVoiceId == "${EngineId.ANDROID_TTS.name}:__default"
                         ListItem(
                             colors = ListItemDefaults.colors(containerColor = Color.Transparent),
                             headlineContent = { Text("Mặc định hệ thống") },
@@ -953,6 +1138,14 @@ private fun VoiceAndQualitySheet(
                                     selected = isSelected,
                                     onClick = { onSelectVoice(EngineId.ANDROID_TTS, null) }
                                 )
+                            },
+                            trailingContent = {
+                                IconButton(onClick = { togglePreview(EngineId.ANDROID_TTS, null) }) {
+                                    Icon(
+                                        imageVector = if (isPreviewing) Icons.Default.Stop else Icons.Default.PlayArrow,
+                                        contentDescription = "Nghe thử giọng"
+                                    )
+                                }
                             },
                             modifier = Modifier.clickable {
                                 onSelectVoice(EngineId.ANDROID_TTS, null)
@@ -963,6 +1156,7 @@ private fun VoiceAndQualitySheet(
 
                 items(voices, key = { "${it.engine.name}:${it.id}" }) { voice ->
                     val isSelected = currentEngine == selectedEngine && currentVoiceId == voice.id
+                    val isPreviewing = previewingVoiceId == "${selectedEngine.name}:${voice.id}"
                     ListItem(
                         colors = ListItemDefaults.colors(containerColor = Color.Transparent),
                         headlineContent = { Text(voice.displayName) },
@@ -974,6 +1168,14 @@ private fun VoiceAndQualitySheet(
                                 selected = isSelected,
                                 onClick = { onSelectVoice(selectedEngine, voice.id) }
                             )
+                        },
+                        trailingContent = {
+                            IconButton(onClick = { togglePreview(selectedEngine, voice.id) }) {
+                                Icon(
+                                    imageVector = if (isPreviewing) Icons.Default.Stop else Icons.Default.PlayArrow,
+                                    contentDescription = "Nghe thử giọng"
+                                )
+                            }
                         },
                         modifier = Modifier.clickable {
                             onSelectVoice(selectedEngine, voice.id)
@@ -987,3 +1189,10 @@ private fun VoiceAndQualitySheet(
 
 private fun formatSpeed(speed: Float): String =
     String.format(Locale.US, "%.2f", speed).trimEnd('0').trimEnd('.')
+
+private fun formatCountdown(remainingMs: Long): String {
+    val totalSec = ((remainingMs + 999L) / 1_000L).coerceAtLeast(1L)
+    val min = totalSec / 60L
+    val sec = totalSec % 60L
+    return String.format(Locale.US, "%d:%02d", min, sec)
+}

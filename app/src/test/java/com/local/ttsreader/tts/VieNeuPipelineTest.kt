@@ -179,6 +179,13 @@ class VieNeuPipelineTest {
         // Already enough silence -> 0 padding
         val longSilence = speech + FloatArray(12_000) { 0f }
         assertEquals(0, VieNeuAudioPost.pausePadSamples(longSilence, next, sr, GapType.MINOR))
+
+        // trimAndFadeWithEdges + pausePadSamplesFromEdges matches exact calibrated pad
+        val postPrev = VieNeuAudioPost.trimAndFadeWithEdges(prev, sr)
+        val postNext = VieNeuAudioPost.trimAndFadeWithEdges(next, sr)
+        val directPad = VieNeuAudioPost.pausePadSamples(postPrev.samples, postNext.samples, sr, GapType.SENTENCE, speed = 1.0f)
+        val cachedPad = VieNeuAudioPost.pausePadSamplesFromEdges(postPrev.tailSilence, postNext.leadSilence, sr, GapType.SENTENCE, speed = 1.0f)
+        assertEquals(directPad, cachedPad)
     }
 
     @Test
@@ -675,6 +682,29 @@ class VieNeuPipelineTest {
         }
     }
 
+    @Test
+    fun speak_togglesAudioKeepAliveDuringPrefetchMissAndClearsAfterward() = runBlocking {
+        val dir = tempFolder.newFolder("vieneu_keepalive")
+        val synth = FakeChunkSynthesizer(fixedSamples = FloatArray(4_800) { 0.3f })
+        val player = FakePcmAudioPlayer()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val engine = VieNeuNanoTtsEngine(
+            modelDir = dir,
+            synthesizerFactory = { synth },
+            player = player,
+            scope = scope,
+            idleTimeoutMs = 0L
+        )
+        try {
+            engine.speak("Xin chào.", SpeakParams("Ái Hân", 1.0f)) {}
+            assertEquals(true, player.keepAliveHistory.firstOrNull())
+            assertEquals(false, player.keepAliveHistory.lastOrNull())
+            assertEquals(1, player.played.size)
+        } finally {
+            engine.release()
+        }
+    }
+
     private fun buildNpy(versionMajor: Int, shape: String, values: FloatArray): ByteArray {
         val dict = "{'descr': '<f4', 'fortran_order': False, 'shape': $shape, }"
         val preambleLen = if (versionMajor == 1) 10 else 12
@@ -749,6 +779,7 @@ class VieNeuPipelineTest {
         private val onPlayThread: () -> Unit = {}
     ) : PcmAudioPlayer {
         val played = CopyOnWriteArrayList<FloatArray>()
+        val keepAliveHistory = CopyOnWriteArrayList<Boolean>()
         val stopCalls = AtomicInteger(0)
         val activePlays = AtomicInteger(0)
         val maxConcurrentPlays = AtomicInteger(0)
@@ -802,6 +833,10 @@ class VieNeuPipelineTest {
             } finally {
                 activePlays.decrementAndGet()
             }
+        }
+
+        override fun setKeepAlive(active: Boolean, sampleRate: Int) {
+            keepAliveHistory.add(active)
         }
 
         override fun stop() {

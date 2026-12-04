@@ -8,6 +8,8 @@ import android.provider.Settings
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -27,6 +29,7 @@ import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.BugReport
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
@@ -41,6 +44,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.ScaffoldDefaults
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -69,12 +73,15 @@ import com.local.ttsreader.data.prefs.AppSettings
 import com.local.ttsreader.data.prefs.VieNeuQuality
 import com.local.ttsreader.diag.AppLogger
 import com.local.ttsreader.tts.ModelDownloadState
+import com.local.ttsreader.tts.PiperVoiceCatalog
 import com.local.ttsreader.tts.SpeakParams
 import com.local.ttsreader.tts.VoiceInfo
 import com.local.ttsreader.ui.components.SectionLabel
 import com.local.ttsreader.ui.components.TactileCard
 import com.local.ttsreader.ui.components.TactileProgressBar
 import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -84,7 +91,7 @@ import kotlinx.coroutines.withContext
 private const val SAMPLE_PHRASE =
     "Xin chào, đây là giọng đọc tiếng Việt ngoại tuyến của ứng dụng Nghe Đọc."
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen(
     container: AppContainer,
@@ -98,12 +105,17 @@ fun SettingsScreen(
 
     val settings by container.settingsRepository.settings.collectAsState(initial = AppSettings())
     val modelState by container.modelDownloadManager.state.collectAsState()
+    val piperStates by container.piperModelManager.states.collectAsState()
     val diagnosticLogs by AppLogger.logs.collectAsState()
 
     var showAndroidVoicePicker by remember { mutableStateOf(false) }
     var showVieNeuVoicePicker by remember { mutableStateOf(false) }
+    var showPiperVoicePicker by remember { mutableStateOf(false) }
+    var showDeleteModelConfirm by remember { mutableStateOf(false) }
+    var deletePiperPackId by remember { mutableStateOf<String?>(null) }
     var androidVoices by remember { mutableStateOf<List<VoiceInfo>>(emptyList()) }
     var vieNeuVoices by remember { mutableStateOf<List<VoiceInfo>>(emptyList()) }
+    var piperVoices by remember { mutableStateOf<List<VoiceInfo>>(emptyList()) }
 
     var isIgnoringBatteryOpt by remember {
         mutableStateOf(checkIgnoringBatteryOptimizations(context))
@@ -112,6 +124,9 @@ fun SettingsScreen(
     var isTestingSample by remember { mutableStateOf(false) }
     var sampleError by remember { mutableStateOf<String?>(null) }
     var sampleJob by remember { mutableStateOf<Job?>(null) }
+    var isTestingPiperSample by remember { mutableStateOf(false) }
+    var piperSampleError by remember { mutableStateOf<String?>(null) }
+    var piperSampleJob by remember { mutableStateOf<Job?>(null) }
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -125,6 +140,10 @@ fun SettingsScreen(
             if (sampleJob?.isActive == true) {
                 sampleJob?.cancel()
                 container.vieNeuTtsEngine.stop()
+            }
+            if (piperSampleJob?.isActive == true) {
+                piperSampleJob?.cancel()
+                container.piperTtsEngine.stop()
             }
         }
     }
@@ -144,6 +163,12 @@ fun SettingsScreen(
             }
         } else {
             vieNeuVoices = emptyList()
+        }
+    }
+
+    LaunchedEffect(piperStates) {
+        piperVoices = withContext(Dispatchers.IO) {
+            runCatching { container.piperTtsEngine.listVoices() }.getOrDefault(emptyList())
         }
     }
 
@@ -169,15 +194,20 @@ fun SettingsScreen(
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 96.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            // 1. Default engine & Android TTS voice
+            // 1. Default engine, speed & Android TTS voice
             item {
+                var sliderSpeed by remember(settings.speechSpeed) {
+                    mutableStateOf(settings.speechSpeed)
+                }
+                val speedPresets = listOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
+
                 TactileCard(modifier = Modifier.fillMaxWidth()) {
                     Column(
                         modifier = Modifier.padding(16.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         SectionLabel("Bộ tổng hợp mặc định")
-                        Row(
+                        FlowRow(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
@@ -192,8 +222,7 @@ fun SettingsScreen(
                                 colors = FilterChipDefaults.filterChipColors(
                                     selectedContainerColor = MaterialTheme.colorScheme.primary,
                                     selectedLabelColor = MaterialTheme.colorScheme.onPrimary
-                                ),
-                                modifier = Modifier.weight(1f)
+                                )
                             )
                             FilterChip(
                                 selected = settings.defaultEngine == EngineId.VIENEU_NANO,
@@ -202,12 +231,24 @@ fun SettingsScreen(
                                         container.settingsRepository.setDefaultEngine(EngineId.VIENEU_NANO)
                                     }
                                 },
-                                label = { Text("VieNeu-TTS-v3-Nano") },
+                                label = { Text("VieNeu Nano") },
                                 colors = FilterChipDefaults.filterChipColors(
                                     selectedContainerColor = MaterialTheme.colorScheme.primary,
                                     selectedLabelColor = MaterialTheme.colorScheme.onPrimary
-                                ),
-                                modifier = Modifier.weight(1f)
+                                )
+                            )
+                            FilterChip(
+                                selected = settings.defaultEngine == EngineId.PIPER_VITS,
+                                onClick = {
+                                    scope.launch {
+                                        container.settingsRepository.setDefaultEngine(EngineId.PIPER_VITS)
+                                    }
+                                },
+                                label = { Text("Piper VITS (Siêu nhẹ)") },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = MaterialTheme.colorScheme.primary,
+                                    selectedLabelColor = MaterialTheme.colorScheme.onPrimary
+                                )
                             )
                         }
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -222,6 +263,38 @@ fun SettingsScreen(
                             },
                             modifier = Modifier.clickable { showAndroidVoicePicker = true }
                         )
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        Text(
+                            text = "Tốc độ đọc mặc định: ${formatSettingsSpeed(sliderSpeed)}x",
+                            style = MaterialTheme.typography.labelLarge
+                        )
+                        Slider(
+                            value = sliderSpeed,
+                            onValueChange = { sliderSpeed = (it * 20f).roundToInt() / 20f },
+                            valueRange = 0.5f..3.0f,
+                            onValueChangeFinished = {
+                                container.playbackController.setSpeed(sliderSpeed)
+                            }
+                        )
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            speedPresets.forEach { preset ->
+                                FilterChip(
+                                    selected = abs(settings.speechSpeed - preset) < 0.03f,
+                                    onClick = {
+                                        sliderSpeed = preset
+                                        container.playbackController.setSpeed(preset)
+                                    },
+                                    label = { Text("${formatSettingsSpeed(preset)}x") },
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = MaterialTheme.colorScheme.primary,
+                                        selectedLabelColor = MaterialTheme.colorScheme.onPrimary
+                                    )
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -344,12 +417,7 @@ fun SettingsScreen(
                                         Text(if (isTestingSample) "Dừng thử" else "Nghe thử")
                                     }
                                     TextButton(
-                                        onClick = {
-                                            sampleJob?.cancel()
-                                            container.vieNeuTtsEngine.stop()
-                                            isTestingSample = false
-                                            container.modelDownloadManager.deleteModel()
-                                        }
+                                        onClick = { showDeleteModelConfirm = true }
                                     ) {
                                         Text("Xóa")
                                     }
@@ -385,9 +453,14 @@ fun SettingsScreen(
 
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
+                        val voiceTitle = if (vieNeuVoices.isNotEmpty()) {
+                            "Giọng đọc VieNeu (${vieNeuVoices.size} giọng)"
+                        } else {
+                            "Giọng đọc VieNeu"
+                        }
                         ListItem(
                             colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-                            headlineContent = { Text("Giọng đọc VieNeu (11 giọng có sẵn)") },
+                            headlineContent = { Text(voiceTitle) },
                             supportingContent = {
                                 val currentDesc = vieNeuVoices
                                     .firstOrNull { it.id == settings.defaultVieNeuVoice }
@@ -420,9 +493,7 @@ fun SettingsScreen(
                             FilterChip(
                                 selected = settings.vieNeuQuality == VieNeuQuality.FAST_8,
                                 onClick = {
-                                    scope.launch {
-                                        container.settingsRepository.setVieNeuQuality(VieNeuQuality.FAST_8)
-                                    }
+                                    container.playbackController.setVieNeuQuality(VieNeuQuality.FAST_8)
                                 },
                                 label = { Text("Nhanh (8 bước)") },
                                 colors = FilterChipDefaults.filterChipColors(
@@ -434,9 +505,7 @@ fun SettingsScreen(
                             FilterChip(
                                 selected = settings.vieNeuQuality == VieNeuQuality.QUALITY_16,
                                 onClick = {
-                                    scope.launch {
-                                        container.settingsRepository.setVieNeuQuality(VieNeuQuality.QUALITY_16)
-                                    }
+                                    container.playbackController.setVieNeuQuality(VieNeuQuality.QUALITY_16)
                                 },
                                 label = { Text("Chất lượng (16 bước)") },
                                 colors = FilterChipDefaults.filterChipColors(
@@ -444,6 +513,175 @@ fun SettingsScreen(
                                     selectedLabelColor = MaterialTheme.colorScheme.onPrimary
                                 ),
                                 modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 2b. Piper VITS Vietnamese Packs (Lightweight CPU)
+            item {
+                TactileCard(modifier = Modifier.fillMaxWidth()) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        SectionLabel("Gói giọng Piper tiếng Việt (CPU)")
+                        Text(
+                            text = "Thuần Việt, cực nhẹ (15–22 MB/gói), tổng hợp nhanh khi tắt màn hình.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+
+                        PiperVoiceCatalog.packs.forEachIndexed { idx, pack ->
+                            if (idx > 0) {
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            }
+                            val pState = piperStates[pack.id] ?: ModelDownloadState.NotDownloaded
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(
+                                    text = pack.displayName,
+                                    style = MaterialTheme.typography.titleSmall
+                                )
+                                Text(
+                                    text = pack.description,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                when (pState) {
+                                    ModelDownloadState.NotDownloaded -> {
+                                        OutlinedButton(
+                                            onClick = { container.piperModelManager.downloadPack(pack.id) }
+                                        ) {
+                                            Text("Tải gói (~${pack.approxSizeMb} MB)")
+                                        }
+                                    }
+
+                                    is ModelDownloadState.Downloading -> {
+                                        val frac = if (pState.totalBytes > 0L) {
+                                            (pState.downloadedBytes.toFloat() / pState.totalBytes).coerceIn(0f, 1f)
+                                        } else {
+                                            0f
+                                        }
+                                        Text(
+                                            text = "${pState.currentFile} (${formatMb(pState.downloadedBytes)} / ${formatMb(pState.totalBytes)} MB)",
+                                            style = MaterialTheme.typography.bodySmall
+                                        )
+                                        TactileProgressBar(progress = frac)
+                                        TextButton(
+                                            onClick = { container.piperModelManager.cancelDownload(pack.id) }
+                                        ) {
+                                            Text("Hủy")
+                                        }
+                                    }
+
+                                    is ModelDownloadState.Paused -> {
+                                        Button(
+                                            onClick = { container.piperModelManager.downloadPack(pack.id) }
+                                        ) {
+                                            Text("Tải lại")
+                                        }
+                                    }
+
+                                    ModelDownloadState.Ready -> {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            Text(
+                                                text = "Sẵn sàng (~${pack.approxSizeMb} MB)",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.primary
+                                            )
+                                            TextButton(
+                                                onClick = { deletePiperPackId = pack.id }
+                                            ) {
+                                                Text("Xóa")
+                                            }
+                                        }
+                                    }
+
+                                    is ModelDownloadState.Error -> {
+                                        Text(
+                                            text = "Lỗi: ${pState.message}",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.error
+                                        )
+                                        OutlinedButton(
+                                            onClick = { container.piperModelManager.downloadPack(pack.id) }
+                                        ) {
+                                            Text("Thử lại")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if (piperVoices.isNotEmpty()) {
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            OutlinedButton(
+                                onClick = {
+                                    if (isTestingPiperSample) {
+                                        piperSampleJob?.cancel()
+                                        container.piperTtsEngine.stop()
+                                        isTestingPiperSample = false
+                                    } else {
+                                        piperSampleError = null
+                                        if (container.playbackController.state.value.isPlaying) {
+                                            container.playbackController.pause()
+                                        }
+                                        isTestingPiperSample = true
+                                        piperSampleJob = scope.launch {
+                                            try {
+                                                container.piperTtsEngine.speak(
+                                                    text = SAMPLE_PHRASE,
+                                                    params = SpeakParams(
+                                                        voiceId = settings.defaultPiperVoice,
+                                                        speed = settings.speechSpeed
+                                                    ),
+                                                    onAudioStart = {}
+                                                )
+                                            } catch (ce: CancellationException) {
+                                                throw ce
+                                            } catch (t: Throwable) {
+                                                piperSampleError = t.message ?: "Không thể phát mẫu thử Piper."
+                                            } finally {
+                                                isTestingPiperSample = false
+                                            }
+                                        }
+                                    }
+                                }
+                            ) {
+                                Icon(
+                                    imageVector = if (isTestingPiperSample) Icons.Default.Stop else Icons.Default.PlayArrow,
+                                    contentDescription = null
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text(if (isTestingPiperSample) "Dừng thử" else "Nghe thử giọng Piper")
+                            }
+
+                            piperSampleError?.let { err ->
+                                Text(
+                                    text = err,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.error
+                                )
+                            }
+
+                            ListItem(
+                                colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                                headlineContent = { Text("Giọng Piper mặc định (${piperVoices.size} giọng)") },
+                                supportingContent = {
+                                    val selectedLabel = piperVoices
+                                        .firstOrNull { it.id == settings.defaultPiperVoice }
+                                        ?.displayName
+                                        ?: settings.defaultPiperVoice
+                                    Text(selectedLabel)
+                                },
+                                trailingContent = {
+                                    Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null)
+                                },
+                                modifier = Modifier.clickable { showPiperVoicePicker = true }
                             )
                         }
                     }
@@ -600,6 +838,36 @@ fun SettingsScreen(
         }
     }
 
+    if (showDeleteModelConfirm) {
+        AlertDialog(
+            onDismissRequest = { showDeleteModelConfirm = false },
+            title = { Text("Xóa mô hình VieNeu?") },
+            text = {
+                Text("Xóa bộ trọng số ngoại tuyến (~347 MB) và giải phóng bộ nhớ. Bạn có thể tải lại bất kỳ lúc nào.")
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showDeleteModelConfirm = false
+                        sampleJob?.cancel()
+                        isTestingSample = false
+                        container.playbackController.pause()
+                        container.vieNeuTtsEngine.stop()
+                        container.vieNeuTtsEngine.onTrimMemory()
+                        container.modelDownloadManager.deleteModel()
+                    }
+                ) {
+                    Text("Xóa", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteModelConfirm = false }) {
+                    Text("Hủy")
+                }
+            }
+        )
+    }
+
     if (showAndroidVoicePicker) {
         ModalBottomSheet(onDismissRequest = { showAndroidVoicePicker = false }) {
             Column(
@@ -705,6 +973,78 @@ fun SettingsScreen(
             }
         }
     }
+    deletePiperPackId?.let { packId ->
+        val packName = PiperVoiceCatalog.findPack(packId)?.displayName ?: packId
+        AlertDialog(
+            onDismissRequest = { deletePiperPackId = null },
+            title = { Text("Xóa gói giọng Piper?") },
+            text = {
+                Text("Xóa $packName khỏi thiết bị. Bạn có thể tải lại bất kỳ lúc nào.")
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        deletePiperPackId = null
+                        piperSampleJob?.cancel()
+                        isTestingPiperSample = false
+                        container.playbackController.pause()
+                        container.piperTtsEngine.stop()
+                        container.piperTtsEngine.onTrimMemory()
+                        container.piperModelManager.deletePack(packId)
+                    }
+                ) {
+                    Text("Xóa", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { deletePiperPackId = null }) {
+                    Text("Hủy")
+                }
+            }
+        )
+    }
+
+    if (showPiperVoicePicker) {
+        ModalBottomSheet(onDismissRequest = { showPiperVoicePicker = false }) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 24.dp)
+            ) {
+                Text(
+                    text = "Chọn giọng Piper tiếng Việt",
+                    style = MaterialTheme.typography.titleLarge,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                )
+                LazyColumn(modifier = Modifier.heightIn(max = 360.dp)) {
+                    items(piperVoices, key = { it.id }) { voice ->
+                        ListItem(
+                            colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                            headlineContent = { Text(voice.displayName) },
+                            supportingContent = { Text(voice.description) },
+                            leadingContent = {
+                                RadioButton(
+                                    selected = settings.defaultPiperVoice == voice.id,
+                                    onClick = {
+                                        scope.launch {
+                                            container.settingsRepository.setDefaultPiperVoice(voice.id)
+                                            showPiperVoicePicker = false
+                                        }
+                                    }
+                                )
+                            },
+                            modifier = Modifier.clickable {
+                                scope.launch {
+                                    container.settingsRepository.setDefaultPiperVoice(voice.id)
+                                    showPiperVoicePicker = false
+                                }
+                            }
+                        )
+                    }
+                }
+            }
+        }
+    }
 }
 
 @Composable
@@ -749,3 +1089,6 @@ private fun openBatteryOptimizationSettings(context: Context) {
 
 private fun formatMb(bytes: Long): String =
     String.format(Locale.US, "%.1f", bytes.coerceAtLeast(0L) / (1024f * 1024f))
+
+private fun formatSettingsSpeed(speed: Float): String =
+    String.format(Locale.US, "%.2f", speed).trimEnd('0').trimEnd('.')

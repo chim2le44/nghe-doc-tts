@@ -101,12 +101,10 @@ class MainActivity : ComponentActivity() {
                     ?.trim()
                     ?.takeIf { it.isNotEmpty() }
                     ?: return
-                val isSingleWebUrl = (text.startsWith("http://", ignoreCase = true) ||
-                    text.startsWith("https://", ignoreCase = true)) &&
-                    text.none { it.isWhitespace() }
+                val sharedUrl = extractSharedWebUrl(text)
                 launchImport {
-                    if (isSingleWebUrl) {
-                        container.documentImporter.importWebUrl(text)
+                    if (sharedUrl != null) {
+                        container.documentImporter.importWebUrl(sharedUrl)
                     } else {
                         container.documentImporter.importPlainText(text, null, SourceType.PASTE)
                     }
@@ -143,5 +141,22 @@ class MainActivity : ComponentActivity() {
 
     companion object {
         const val EXTRA_OPEN_PLAYER = "open_player"
+        private val URL_REGEX = Regex("""https?://\S+""", RegexOption.IGNORE_CASE)
+        private val TRAILING_URL_PUNCT = charArrayOf('.', ',', ';', ':', '!', '?', ')', '"', '\'', '”', '’', ']')
+
+        internal fun extractSharedWebUrl(sharedText: String): String? {
+            val trimmed = sharedText.trim()
+            if (trimmed.isEmpty()) return null
+            if ((trimmed.startsWith("http://", ignoreCase = true) ||
+                    trimmed.startsWith("https://", ignoreCase = true)) &&
+                trimmed.none { it.isWhitespace() }
+            ) {
+                return trimmed
+            }
+            if (trimmed.length > 500 || trimmed.lines().size > 5) return null
+            val matches = URL_REGEX.findAll(trimmed).toList()
+            if (matches.size != 1) return null
+            return matches.single().value.trimEnd(*TRAILING_URL_PUNCT)
+        }
     }
 }

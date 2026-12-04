@@ -35,7 +35,8 @@ class VieNeuNanoTtsEngine(
     private val player: PcmAudioPlayer = AndroidAudioTrackPlayer(),
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
     private val idleTimeoutMs: Long = 300_000L,
-    private val workDispatcher: CoroutineDispatcher = Dispatchers.Default
+    private val workDispatcher: CoroutineDispatcher = Dispatchers.Default,
+    private val screenInteractiveProvider: () -> Boolean = { true }
 ) : TtsEngine {
 
     private data class VoiceConfig(
@@ -53,7 +54,9 @@ class VieNeuNanoTtsEngine(
 
     private class SynthesizedChunk(
         val spec: ChunkSpec,
-        val samples: FloatArray
+        val samples: FloatArray,
+        val leadSilence: Int,
+        val tailSilence: Int
     )
 
     override val engineId: EngineId = EngineId.VIENEU_NANO
@@ -82,7 +85,7 @@ class VieNeuNanoTtsEngine(
     private var prefetchJob: Job? = null
     private var idleJob: Job? = null
 
-    private var lastPlayedSamples: FloatArray? = null
+    private var lastPlayedTailSilence: Int? = null
     private var lastAudioEndMs: Long = 0L
 
     override fun isReady(): Boolean = ModelDownloadManager.DEFAULT_VIENEU_ARTIFACTS.all { artifact ->
@@ -126,8 +129,8 @@ class VieNeuNanoTtsEngine(
                     }
                 }
 
-                val initialPrevSamples = if (params.leadingGap != null) lastPlayedSamples else null
-                val initialPrevGap = if (initialPrevSamples != null) params.leadingGap else null
+                val initialPrevTail = if (params.leadingGap != null) lastPlayedTailSilence else null
+                val initialPrevGap = if (initialPrevTail != null) params.leadingGap else null
 
                 var completedNormally = false
                 try {
@@ -147,15 +150,15 @@ class VieNeuNanoTtsEngine(
 
                             if (cached != null) {
                                 AppLogger.d("VieNeu", "prefetch_hit chars=${text.length} chunks=${cached.size}")
-                                val lastSamples = playChunks(
+                                val lastTail = playChunks(
                                     chunks = cached,
-                                    initialPrevSamples = initialPrevSamples,
+                                    initialPrevTail = initialPrevTail,
                                     initialPrevGap = initialPrevGap,
                                     speed = params.speed,
                                     cancelFlag = cancelFlag,
                                     notifyStart = notifyStart
                                 )
-                                lastPlayedSamples = lastSamples
+                                lastPlayedTailSilence = lastTail
                                 lastAudioEndMs = System.currentTimeMillis()
                                 completedNormally = true
                                 return@coroutineScope
@@ -173,6 +176,7 @@ class VieNeuNanoTtsEngine(
                             }
 
                             try {
+                                player.setKeepAlive(true, VieNeuAudioPost.DEFAULT_SAMPLE_RATE)
                                 val chunks = withContext(workDispatcher) {
                                     synthLock.withLock {
                                         if (cancelFlag.get() || released) {
@@ -187,18 +191,19 @@ class VieNeuNanoTtsEngine(
                                     return@coroutineScope
                                 }
 
-                                var prevSamples: FloatArray? = initialPrevSamples
+                                var prevTail: Int? = initialPrevTail
                                 var prevGap: GapType? = initialPrevGap
 
                                 if (chunks.size == 1) {
                                     val chunkSpec = chunks[0]
-                                    val samples = withContext(workDispatcher) {
+                                    val synthesized = withContext(workDispatcher) {
                                         synthesizeSingleChunk(chunkSpec, params, cancelFlag)
                                     }
                                     releaseUrgentSynth()
-                                    prevSamples = playChunkWithGap(
-                                        samples = samples,
-                                        prevSamples = prevSamples,
+                                    player.setKeepAlive(false)
+                                    prevTail = playChunkWithGap(
+                                        chunk = synthesized,
+                                        prevTailSilence = prevTail,
                                         prevGap = prevGap,
                                         speed = params.speed,
                                         cancelFlag = cancelFlag,
@@ -212,8 +217,8 @@ class VieNeuNanoTtsEngine(
                                                 if (cancelFlag.get() || released || !isActive) {
                                                     throw CancellationException("VieNeu speak cancelled.")
                                                 }
-                                                val samples = synthesizeSingleChunk(chunkSpec, params, cancelFlag)
-                                                chunkChannel.send(SynthesizedChunk(chunkSpec, samples))
+                                                val synthesized = synthesizeSingleChunk(chunkSpec, params, cancelFlag)
+                                                chunkChannel.send(synthesized)
                                             }
                                             chunkChannel.close()
                                         } catch (t: Throwable) {
@@ -226,9 +231,9 @@ class VieNeuNanoTtsEngine(
 
                                     try {
                                         for (synthesized in chunkChannel) {
-                                            prevSamples = playChunkWithGap(
-                                                samples = synthesized.samples,
-                                                prevSamples = prevSamples,
+                                            prevTail = playChunkWithGap(
+                                                chunk = synthesized,
+                                                prevTailSilence = prevTail,
                                                 prevGap = prevGap,
                                                 speed = params.speed,
                                                 cancelFlag = cancelFlag,
@@ -244,10 +249,11 @@ class VieNeuNanoTtsEngine(
                                     }
                                 }
 
-                                lastPlayedSamples = prevSamples
+                                lastPlayedTailSilence = prevTail
                                 lastAudioEndMs = System.currentTimeMillis()
                                 completedNormally = true
                             } finally {
+                                player.setKeepAlive(false)
                                 releaseUrgentSynth()
                             }
                         } finally {
@@ -309,7 +315,7 @@ class VieNeuNanoTtsEngine(
             prefetchJob = null
             inFlightPrefetchKey = null
             pendingPrefetchTargets = emptyList()
-            lastPlayedSamples = null
+            lastPlayedTailSilence = null
             lastAudioEndMs = 0L
         }
         player.stop()
@@ -345,7 +351,7 @@ class VieNeuNanoTtsEngine(
         chunkSpec: ChunkSpec,
         params: SpeakParams,
         cancelFlag: AtomicBoolean
-    ): FloatArray {
+    ): SynthesizedChunk {
         val synthStartMs = System.currentTimeMillis()
         val samples = synthLock.withLock {
             if (cancelFlag.get() || released) {
@@ -363,9 +369,16 @@ class VieNeuNanoTtsEngine(
         val audioMs = (samples.size * 1000L) / VieNeuAudioPost.DEFAULT_SAMPLE_RATE
         AppLogger.d(
             "VieNeu",
-            "synth_done chars=${chunkSpec.text.length} synthMs=$elapsedMs audioMs=$audioMs rtf=${formatRtf(elapsedMs, audioMs)}"
+            "synth_done chars=${chunkSpec.text.length} synthMs=$elapsedMs audioMs=$audioMs rtf=${formatRtf(elapsedMs, audioMs)} screenOn=${screenInteractiveProvider()}"
         )
-        return samples
+        return buildSynthesizedChunk(chunkSpec, samples)
+    }
+
+    private fun buildSynthesizedChunk(spec: ChunkSpec, samples: FloatArray): SynthesizedChunk {
+        if (samples.isEmpty()) return SynthesizedChunk(spec, samples, 0, 0)
+        val (lead, tailRaw) = VieNeuAudioPost.edgeSilence(samples, VieNeuAudioPost.DEFAULT_SAMPLE_RATE)
+        val tail = if (lead >= samples.size) samples.size else tailRaw
+        return SynthesizedChunk(spec, samples, lead, tail)
     }
 
     private fun ensurePrefetchRunning() {
@@ -452,7 +465,7 @@ class VieNeuNanoTtsEngine(
                                             urgentSynthCount.get() > 0
                                     }
                                 )
-                                SynthesizedChunk(spec, samples)
+                                buildSynthesizedChunk(spec, samples)
                             }
                         }
                     }.getOrNull() ?: break
@@ -462,7 +475,7 @@ class VieNeuNanoTtsEngine(
                     val audioMs = (totalSamples * 1000L) / VieNeuAudioPost.DEFAULT_SAMPLE_RATE
                     AppLogger.d(
                         "VieNeu",
-                        "prefetch_done chars=${text.length} chunks=${synthesized.size} synthMs=$elapsedMs audioMs=$audioMs"
+                        "prefetch_done chars=${text.length} chunks=${synthesized.size} synthMs=$elapsedMs audioMs=$audioMs screenOn=${screenInteractiveProvider()}"
                     )
 
                     synchronized(stateLock) {
@@ -508,18 +521,18 @@ class VieNeuNanoTtsEngine(
 
     private suspend fun playChunks(
         chunks: List<SynthesizedChunk>,
-        initialPrevSamples: FloatArray?,
+        initialPrevTail: Int?,
         initialPrevGap: GapType?,
         speed: Float,
         cancelFlag: AtomicBoolean,
         notifyStart: () -> Unit
-    ): FloatArray? {
-        var prevSamples: FloatArray? = initialPrevSamples
+    ): Int? {
+        var prevTail: Int? = initialPrevTail
         var prevGap: GapType? = initialPrevGap
         for (chunk in chunks) {
-            prevSamples = playChunkWithGap(
-                samples = chunk.samples,
-                prevSamples = prevSamples,
+            prevTail = playChunkWithGap(
+                chunk = chunk,
+                prevTailSilence = prevTail,
                 prevGap = prevGap,
                 speed = speed,
                 cancelFlag = cancelFlag,
@@ -527,26 +540,27 @@ class VieNeuNanoTtsEngine(
             )
             prevGap = chunk.spec.gapAfter
         }
-        return prevSamples
+        return prevTail
     }
 
     private suspend fun playChunkWithGap(
-        samples: FloatArray,
-        prevSamples: FloatArray?,
+        chunk: SynthesizedChunk,
+        prevTailSilence: Int?,
         prevGap: GapType?,
         speed: Float,
         cancelFlag: AtomicBoolean,
         notifyStart: () -> Unit
-    ): FloatArray? {
+    ): Int? {
         if (cancelFlag.get() || released || !currentCoroutineContext().isActive) {
             throw CancellationException("VieNeu speak cancelled.")
         }
-        if (samples.isEmpty()) return prevSamples
+        val samples = chunk.samples
+        if (samples.isEmpty()) return prevTailSilence
 
-        val pad = if (prevSamples != null && prevGap != null) {
-            VieNeuAudioPost.pausePadSamples(
-                prev = prevSamples,
-                next = samples,
+        val pad = if (prevTailSilence != null && prevGap != null) {
+            VieNeuAudioPost.pausePadSamplesFromEdges(
+                prevTailSilence = prevTailSilence,
+                nextLeadSilence = chunk.leadSilence,
                 sampleRate = VieNeuAudioPost.DEFAULT_SAMPLE_RATE,
                 gap = prevGap,
                 speed = speed
@@ -580,7 +594,7 @@ class VieNeuNanoTtsEngine(
         if (cancelFlag.get() || released || !currentCoroutineContext().isActive) {
             throw CancellationException("VieNeu speak cancelled.")
         }
-        return samples
+        return chunk.tailSilence
     }
 
     private fun invalidateIfConfigChanged(params: SpeakParams) {
@@ -595,7 +609,7 @@ class VieNeuNanoTtsEngine(
                 pendingPrefetchTargets = emptyList()
                 pendingPrefetchParams = null
                 prefetchCache.clear()
-                lastPlayedSamples = null
+                lastPlayedTailSilence = null
                 lastAudioEndMs = 0L
             }
         }
@@ -632,7 +646,7 @@ class VieNeuNanoTtsEngine(
             inFlightPrefetchKey = null
             pendingPrefetchTargets = emptyList()
             prefetchCache.clear()
-            lastPlayedSamples = null
+            lastPlayedTailSilence = null
             lastAudioEndMs = 0L
         }
         synthLock.withLock {

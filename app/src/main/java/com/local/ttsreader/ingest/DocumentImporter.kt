@@ -127,6 +127,7 @@ class DocumentImporter(
         if (totalSentences == 0) {
             throw ImportException("Không có nội dung văn bản hợp lệ để nhập.")
         }
+        val totalChars = virtualChapters.sumOf { ch -> ch.sentences.sumOf { it.text.length } }
 
         val documentTitle = if (deriveTitleFromFirstSentence) {
             deriveDefaultTitle(virtualChapters.first().sentences.first().text)
@@ -144,7 +145,8 @@ class DocumentImporter(
                     sourceRef = sourceRef,
                     createdAt = now,
                     lastOpenedAt = now,
-                    totalSentences = totalSentences
+                    totalSentences = totalSentences,
+                    totalChars = totalChars
                 )
             )
 
@@ -176,7 +178,9 @@ class DocumentImporter(
             }
 
             dao.insertChapters(chapterEntities)
-            dao.insertSentences(sentenceEntities)
+            sentenceEntities.chunked(500).forEach { batch ->
+                dao.insertSentences(batch)
+            }
             docId
         }
     }

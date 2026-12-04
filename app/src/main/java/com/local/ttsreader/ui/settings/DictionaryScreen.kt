@@ -86,6 +86,8 @@ fun DictionaryScreen(
 
     var editingRule by remember { mutableStateOf<PronunciationRuleEntity?>(null) }
     var showRuleDialog by remember { mutableStateOf(false) }
+    var deletingRule by remember { mutableStateOf<PronunciationRuleEntity?>(null) }
+    var pendingImportedRules by remember { mutableStateOf<List<PronunciationRuleEntity>?>(null) }
 
     val exportLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/json")
@@ -103,6 +105,7 @@ fun DictionaryScreen(
                                     put("replacement", rule.replacement)
                                     put("isRegex", rule.isRegex)
                                     put("ignoreCase", rule.ignoreCase)
+                                    put("wholeWord", rule.wholeWord)
                                     put("isEnabled", rule.isEnabled)
                                     put("sortOrder", rule.sortOrder)
                                 }
@@ -147,21 +150,32 @@ fun DictionaryScreen(
                                         replacement = obj.optString("replacement", ""),
                                         isRegex = isRegex,
                                         ignoreCase = obj.optBoolean("ignoreCase", true),
+                                        wholeWord = obj.optBoolean("wholeWord", false),
                                         isEnabled = obj.optBoolean("isEnabled", true),
                                         sortOrder = obj.optInt("sortOrder", i)
                                     )
                                 )
                             }
                         }
-                        dictionaryDao.replaceAllRules(imported)
-                        imported.size
+                        imported
                     }
                 }
-                snackbarHostState.showSnackbar(
-                    result.fold(
-                        onSuccess = { count -> "Đã nhập $count quy tắc" },
-                        onFailure = { err -> "Lỗi nhập JSON: ${err.message ?: "Định dạng không hợp lệ"}" }
-                    )
+                result.fold(
+                    onSuccess = { imported ->
+                        if (rules.isEmpty()) {
+                            withContext(Dispatchers.IO) {
+                                dictionaryDao.replaceAllRules(imported)
+                            }
+                            snackbarHostState.showSnackbar("Đã nhập ${imported.size} quy tắc")
+                        } else {
+                            pendingImportedRules = imported
+                        }
+                    },
+                    onFailure = { err ->
+                        snackbarHostState.showSnackbar(
+                            "Lỗi nhập JSON: ${err.message ?: "Định dạng không hợp lệ"}"
+                        )
+                    }
                 )
             }
         }
@@ -300,6 +314,7 @@ fun DictionaryScreen(
                                     )
                                     val flags = buildList {
                                         if (rule.isRegex) add("Regex")
+                                        else if (rule.wholeWord) add("Nguyên từ")
                                         if (rule.ignoreCase) add("Không phân biệt hoa/thường")
                                     }
                                     if (flags.isNotEmpty()) {
@@ -349,13 +364,7 @@ fun DictionaryScreen(
                                     Icon(Icons.Default.Edit, contentDescription = "Sửa")
                                 }
                                 IconButton(
-                                    onClick = {
-                                        scope.launch {
-                                            withContext(Dispatchers.IO) {
-                                                dictionaryDao.deleteRule(rule.id)
-                                            }
-                                        }
-                                    }
+                                    onClick = { deletingRule = rule }
                                 ) {
                                     Icon(Icons.Default.Delete, contentDescription = "Xóa")
                                 }
@@ -367,11 +376,95 @@ fun DictionaryScreen(
         }
     }
 
+    deletingRule?.let { target ->
+        AlertDialog(
+            onDismissRequest = { deletingRule = null },
+            title = { Text("Xóa quy tắc?") },
+            text = { Text("Xóa quy tắc \"${target.pattern} → ${target.replacement}\"?") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        deletingRule = null
+                        scope.launch {
+                            withContext(Dispatchers.IO) {
+                                dictionaryDao.deleteRule(target.id)
+                            }
+                        }
+                    }
+                ) {
+                    Text("Xóa", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { deletingRule = null }) {
+                    Text("Hủy")
+                }
+            }
+        )
+    }
+
+    pendingImportedRules?.let { imported ->
+        AlertDialog(
+            onDismissRequest = { pendingImportedRules = null },
+            title = { Text("Nhập ${imported.size} quy tắc") },
+            text = {
+                Text("Bạn muốn gộp thêm vào danh sách hiện có (${rules.size} quy tắc) hay ghi đè toàn bộ?")
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingImportedRules = null
+                        scope.launch {
+                            val added = withContext(Dispatchers.IO) {
+                                val existingKeys = rules.mapTo(HashSet()) {
+                                    listOf(it.pattern, it.isRegex, it.ignoreCase, it.wholeWord)
+                                }
+                                var nextOrder = (rules.maxOfOrNull { it.sortOrder } ?: -1) + 1
+                                val toInsert = imported.filter { item ->
+                                    existingKeys.add(listOf(item.pattern, item.isRegex, item.ignoreCase, item.wholeWord))
+                                }.map { item ->
+                                    item.copy(sortOrder = nextOrder++)
+                                }
+                                if (toInsert.isNotEmpty()) {
+                                    dictionaryDao.insertRules(toInsert)
+                                }
+                                toInsert.size
+                            }
+                            snackbarHostState.showSnackbar("Đã gộp thêm $added quy tắc mới")
+                        }
+                    }
+                ) {
+                    Text("Gộp thêm")
+                }
+            },
+            dismissButton = {
+                Row {
+                    TextButton(onClick = { pendingImportedRules = null }) {
+                        Text("Hủy")
+                    }
+                    TextButton(
+                        onClick = {
+                            pendingImportedRules = null
+                            scope.launch {
+                                withContext(Dispatchers.IO) {
+                                    dictionaryDao.replaceAllRules(imported)
+                                }
+                                snackbarHostState.showSnackbar("Đã ghi đè ${imported.size} quy tắc")
+                            }
+                        }
+                    ) {
+                        Text("Ghi đè toàn bộ", color = MaterialTheme.colorScheme.error)
+                    }
+                }
+            }
+        )
+    }
+
     if (showRuleDialog) {
         val current = editingRule
         RuleEditorDialog(
             initialRule = current,
-            onSave = { pattern, replacement, isRegex, ignoreCase ->
+            onSave = { pattern, replacement, isRegex, ignoreCase, wholeWord ->
                 val nextOrder = current?.sortOrder ?: ((rules.maxOfOrNull { it.sortOrder } ?: -1) + 1)
                 val updated = PronunciationRuleEntity(
                     id = current?.id ?: 0L,
@@ -379,6 +472,7 @@ fun DictionaryScreen(
                     replacement = replacement,
                     isRegex = isRegex,
                     ignoreCase = ignoreCase,
+                    wholeWord = if (isRegex) false else wholeWord,
                     isEnabled = current?.isEnabled ?: true,
                     sortOrder = nextOrder
                 )
@@ -401,13 +495,14 @@ fun DictionaryScreen(
 @Composable
 private fun RuleEditorDialog(
     initialRule: PronunciationRuleEntity?,
-    onSave: (pattern: String, replacement: String, isRegex: Boolean, ignoreCase: Boolean) -> Unit,
+    onSave: (pattern: String, replacement: String, isRegex: Boolean, ignoreCase: Boolean, wholeWord: Boolean) -> Unit,
     onDismiss: () -> Unit
 ) {
     var pattern by remember(initialRule) { mutableStateOf(initialRule?.pattern.orEmpty()) }
     var replacement by remember(initialRule) { mutableStateOf(initialRule?.replacement.orEmpty()) }
     var isRegex by remember(initialRule) { mutableStateOf(initialRule?.isRegex ?: false) }
     var ignoreCase by remember(initialRule) { mutableStateOf(initialRule?.ignoreCase ?: true) }
+    var wholeWord by remember(initialRule) { mutableStateOf(initialRule?.wholeWord ?: true) }
     var validationError by remember(initialRule) { mutableStateOf<String?>(null) }
 
     AlertDialog(
@@ -458,6 +553,24 @@ private fun RuleEditorDialog(
                         }
                     )
                 }
+                if (!isRegex) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { wholeWord = !wholeWord },
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Khớp nguyên từ (tránh đè từ ghép)",
+                            style = MaterialTheme.typography.bodyMedium,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Switch(
+                            checked = wholeWord,
+                            onCheckedChange = { wholeWord = it }
+                        )
+                    }
+                }
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -483,7 +596,7 @@ private fun RuleEditorDialog(
                     if (error != null) {
                         validationError = error
                     } else {
-                        onSave(pattern, replacement, isRegex, ignoreCase)
+                        onSave(pattern, replacement, isRegex, ignoreCase, wholeWord)
                     }
                 }
             ) {
