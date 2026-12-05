@@ -8,7 +8,6 @@ plugins {
 android {
     namespace = "com.local.ttsreader"
     compileSdk = 35
-    ndkVersion = "28.2.13676358"
 
     defaultConfig {
         applicationId = "com.local.ttsreader"
@@ -44,13 +43,6 @@ android {
 
     buildFeatures {
         compose = true
-    }
-
-    externalNativeBuild {
-        cmake {
-            path = file("src/main/cpp/CMakeLists.txt")
-            version = "3.31.5"
-        }
     }
 
     testOptions {
@@ -92,8 +84,7 @@ dependencies {
     implementation(libs.jsoup)
     implementation(libs.readability4j)
     implementation(libs.pdfbox.android)
-    implementation(libs.onnxruntime.android)
-    implementation(files("libs/sherpa-onnx-static-link-onnxruntime-2.0.3.aar"))
+    implementation(files("libs/sherpa-onnx-static-link-onnxruntime-1.13.8.aar"))
     implementation(libs.commons.compress)
     implementation(libs.kotlinx.coroutines.android)
 

@@ -8,15 +8,14 @@ import com.local.ttsreader.data.db.EngineId
 import com.local.ttsreader.data.db.PronunciationRuleEntity
 import com.local.ttsreader.data.db.SentenceEntity
 import com.local.ttsreader.data.prefs.AppSettings
+import com.local.ttsreader.data.prefs.PauseDurations
 import com.local.ttsreader.data.prefs.SettingsRepository
-import com.local.ttsreader.data.prefs.VieNeuQuality
 import com.local.ttsreader.diag.AppLogger
 import com.local.ttsreader.text.PronunciationProcessor
 import com.local.ttsreader.tts.GapType
 import com.local.ttsreader.tts.PiperVitsTtsEngine
 import com.local.ttsreader.tts.SpeakParams
 import com.local.ttsreader.tts.TtsEngine
-import com.local.ttsreader.tts.VieNeuNanoTtsEngine
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
@@ -44,8 +43,7 @@ class PlaybackController(
     private val db: AppDatabase,
     private val settingsRepo: SettingsRepository,
     private val androidEngine: TtsEngine,
-    private val vieNeuEngine: TtsEngine,
-    private val piperEngine: TtsEngine? = null,
+    private val piperEngine: TtsEngine,
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate),
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val clockMs: () -> Long = { System.currentTimeMillis() },
@@ -231,7 +229,7 @@ class PlaybackController(
                     activeEngine = resolved.engine,
                     activeVoiceId = resolved.voiceId,
                     speed = appSettings.speechSpeed,
-                    vieNeuQuality = appSettings.vieNeuQuality,
+                    pauseDurations = appSettings.pauseDurations,
                     isPlaying = desiredPlaying,
                     errorMessage = resolved.warningMessage
                 )
@@ -386,15 +384,16 @@ class PlaybackController(
         }
     }
 
-    fun setVieNeuQuality(quality: VieNeuQuality) {
-        _state.update { it.copy(vieNeuQuality = quality) }
+    fun setPauseDurations(pauses: PauseDurations) {
+        val clamped = pauses.clamped()
+        _state.update { it.copy(pauseDurations = clamped) }
         interruptAndEnqueue(playing = null) { cmdGen ->
             persistCurrentPositionIfNeeded()
             withContext(NonCancellable) {
-                settingsRepo.setVieNeuQuality(quality)
+                settingsRepo.setPauseDurations(clamped)
             }
             if (!isLatestGen(cmdGen)) return@interruptAndEnqueue
-            _state.update { it.copy(vieNeuQuality = quality) }
+            _state.update { it.copy(pauseDurations = clamped) }
             val s = _state.value
             val docId = s.documentId
             if (desiredPlaying && docId != null) {
@@ -464,7 +463,7 @@ class PlaybackController(
                     activeEngine = resolved.engine,
                     activeVoiceId = resolved.voiceId,
                     speed = appSettings.speechSpeed,
-                    vieNeuQuality = appSettings.vieNeuQuality,
+                    pauseDurations = appSettings.pauseDurations,
                     errorMessage = resolved.warningMessage
                 )
             }
@@ -506,7 +505,6 @@ class PlaybackController(
     }
 
     fun onTrimMemory() {
-        (vieNeuEngine as? VieNeuNanoTtsEngine)?.onTrimMemory()
         (piperEngine as? PiperVitsTtsEngine)?.onTrimMemory()
     }
 
@@ -514,18 +512,11 @@ class PlaybackController(
         val playing = _state.value.isPlaying
         val action = resolveTtsMemoryTrimAction(level, playing)
         AppLogger.i("Playback", "onTrimMemory level=$level playing=$playing action=$action")
-        val vieNeu = vieNeuEngine as? VieNeuNanoTtsEngine
-        val piper = piperEngine as? PiperVitsTtsEngine
+        val piper = piperEngine as? PiperVitsTtsEngine ?: return
         when (action) {
             MemoryTrimAction.NONE -> Unit
-            MemoryTrimAction.CLEAR_PREFETCH_ONLY -> {
-                vieNeu?.clearPrefetchCache()
-                piper?.clearPrefetchCache()
-            }
-            MemoryTrimAction.UNLOAD_ALL -> {
-                vieNeu?.onTrimMemory()
-                piper?.onTrimMemory()
-            }
+            MemoryTrimAction.CLEAR_PREFETCH_ONLY -> piper.clearPrefetchCache()
+            MemoryTrimAction.UNLOAD_ALL -> piper.onTrimMemory()
         }
     }
 
@@ -547,8 +538,7 @@ class PlaybackController(
         progressWriterJob.cancel()
         commandProcessorJob.cancel()
         androidEngine.release()
-        vieNeuEngine.release()
-        piperEngine?.release()
+        piperEngine.release()
     }
 
     private fun selectChapterRelative(delta: Int) {
@@ -694,7 +684,7 @@ class PlaybackController(
                 activeEngine = resolved.engine,
                 activeVoiceId = resolved.voiceId,
                 speed = if (isLatestGen(cmdGen)) appSettings.speechSpeed else it.speed,
-                vieNeuQuality = if (isLatestGen(cmdGen)) appSettings.vieNeuQuality else it.vieNeuQuality,
+                pauseDurations = if (isLatestGen(cmdGen)) appSettings.pauseDurations else it.pauseDurations,
                 errorMessage = resolved.warningMessage
             )
         }
@@ -751,14 +741,13 @@ class PlaybackController(
     ) {
         val snapshot = _state.value
         val engine = when (snapshot.activeEngine) {
-            EngineId.VIENEU_NANO -> vieNeuEngine
-            EngineId.PIPER_VITS -> piperEngine ?: androidEngine
+            EngineId.PIPER_VITS -> piperEngine
             EngineId.ANDROID_TTS -> androidEngine
         }
         val speakParams = SpeakParams(
             voiceId = snapshot.activeVoiceId,
             speed = snapshot.speed,
-            vieNeuQuality = snapshot.vieNeuQuality
+            pauseDurations = snapshot.pauseDurations
         )
 
         val job = scope.launch(start = CoroutineStart.LAZY) {
@@ -1133,20 +1122,11 @@ class PlaybackController(
         val requestedEngine = preferredEngine ?: settings.defaultEngine
         val defaultVoiceForEngine = when (requestedEngine) {
             EngineId.ANDROID_TTS -> settings.defaultAndroidVoice
-            EngineId.VIENEU_NANO -> settings.defaultVieNeuVoice
             EngineId.PIPER_VITS -> settings.defaultPiperVoice
         }
         val requestedVoice = preferredVoice ?: defaultVoiceForEngine
 
-        if (requestedEngine == EngineId.VIENEU_NANO && !vieNeuEngine.isReady()) {
-            AppLogger.w("Playback", "VieNeu model not ready -> fallback to Android TTS")
-            return ResolvedVoice(
-                engine = EngineId.ANDROID_TTS,
-                voiceId = settings.defaultAndroidVoice,
-                warningMessage = VIENEU_NOT_READY_WARNING
-            )
-        }
-        if (requestedEngine == EngineId.PIPER_VITS && piperEngine?.isReady() != true) {
+        if (requestedEngine == EngineId.PIPER_VITS && !piperEngine.isReady()) {
             AppLogger.w("Playback", "Piper model not ready -> fallback to Android TTS")
             return ResolvedVoice(
                 engine = EngineId.ANDROID_TTS,
@@ -1164,8 +1144,6 @@ class PlaybackController(
     companion object {
         private const val MAX_PREFETCH = 3
         private const val MAX_CACHED_CHAPTERS = 5
-        const val VIENEU_NOT_READY_WARNING =
-            "Model VieNeu chưa sẵn sàng — đang phát tạm bằng Android TTS."
         const val PIPER_NOT_READY_WARNING =
             "Gói giọng Piper chưa sẵn sàng — đang phát tạm bằng Android TTS."
     }

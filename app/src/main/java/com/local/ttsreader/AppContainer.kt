@@ -14,10 +14,8 @@ import com.local.ttsreader.ingest.WebArticleFetcher
 import com.local.ttsreader.playback.PlaybackController
 import com.local.ttsreader.playback.TtsPlaybackService
 import com.local.ttsreader.tts.AndroidSystemTtsEngine
-import com.local.ttsreader.tts.ModelDownloadManager
 import com.local.ttsreader.tts.PiperModelManager
 import com.local.ttsreader.tts.PiperVitsTtsEngine
-import com.local.ttsreader.tts.VieNeuNanoTtsEngine
 import java.io.File
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -58,31 +56,11 @@ class AppContainer(context: Context) {
         webFetcher = webFetcher
     )
 
-    private val modelDir: File = File(appContext.noBackupFilesDir, "vieneu_v3_nano")
-
-    val modelDownloadManager: ModelDownloadManager = ModelDownloadManager(
-        modelDir = modelDir,
-        client = okHttpClient
-    )
-
     val androidTtsEngine: AndroidSystemTtsEngine = AndroidSystemTtsEngine(appContext)
-
-    private val vieNeuSynthExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
-        Thread({
-            runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO) }
-            runnable.run()
-        }, "vieneu-synth")
-    }
 
     private val screenInteractiveProvider: () -> Boolean = {
         appContext.getSystemService(PowerManager::class.java)?.isInteractive ?: true
     }
-
-    val vieNeuTtsEngine: VieNeuNanoTtsEngine = VieNeuNanoTtsEngine(
-        modelDir = modelDir,
-        workDispatcher = vieNeuSynthExecutor.asCoroutineDispatcher(),
-        screenInteractiveProvider = screenInteractiveProvider
-    )
 
     private val piperDir: File = File(appContext.noBackupFilesDir, "piper_vi")
 
@@ -108,7 +86,6 @@ class AppContainer(context: Context) {
         db = db,
         settingsRepo = settingsRepository,
         androidEngine = androidTtsEngine,
-        vieNeuEngine = vieNeuTtsEngine,
         piperEngine = piperTtsEngine
     )
 
@@ -128,7 +105,6 @@ class AppContainer(context: Context) {
     fun release() {
         TtsPlaybackService.setControllerProvider(null)
         playbackController.release()
-        vieNeuSynthExecutor.shutdown()
         piperSynthExecutor.shutdown()
         db.close()
     }

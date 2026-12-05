@@ -3,19 +3,29 @@ package com.local.ttsreader.ui.components
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
@@ -25,6 +35,9 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.local.ttsreader.data.db.SourceType
+import com.local.ttsreader.data.prefs.PauseDurations
+import java.util.Locale
+import kotlin.math.roundToInt
 
 @Composable
 fun TactileCard(
@@ -203,3 +216,104 @@ fun SectionLabel(
         modifier = modifier
     )
 }
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun PauseDurationControls(
+    pauses: PauseDurations,
+    onCommit: (PauseDurations) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    var minorMs by remember(pauses.minorMs) { mutableIntStateOf(pauses.minorMs) }
+    var sentenceMs by remember(pauses.sentenceMs) { mutableIntStateOf(pauses.sentenceMs) }
+    var paragraphMs by remember(pauses.paragraphMs) { mutableIntStateOf(pauses.paragraphMs) }
+
+    val presets = listOf(
+        "Gọn" to PauseDurations.COMPACT,
+        "Mặc định" to PauseDurations.DEFAULT,
+        "Thư giãn" to PauseDurations.RELAXED
+    )
+
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            presets.forEach { (label, preset) ->
+                FilterChip(
+                    selected = pauses == preset,
+                    onClick = {
+                        minorMs = preset.minorMs
+                        sentenceMs = preset.sentenceMs
+                        paragraphMs = preset.paragraphMs
+                        onCommit(preset)
+                    },
+                    label = { Text(label) },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = MaterialTheme.colorScheme.primary,
+                        selectedLabelColor = MaterialTheme.colorScheme.onPrimary
+                    )
+                )
+            }
+        }
+
+        PauseSliderRow(
+            label = "Dấu phẩy / vế câu",
+            ms = minorMs,
+            maxMs = 1_000,
+            onValueChange = { minorMs = it },
+            onFinished = {
+                onCommit(PauseDurations(minorMs, sentenceMs, paragraphMs))
+            }
+        )
+        PauseSliderRow(
+            label = "Giữa các câu (. ! ?)",
+            ms = sentenceMs,
+            maxMs = 1_500,
+            onValueChange = { sentenceMs = it },
+            onFinished = {
+                onCommit(PauseDurations(minorMs, sentenceMs, paragraphMs))
+            }
+        )
+        PauseSliderRow(
+            label = "Xuống đoạn",
+            ms = paragraphMs,
+            maxMs = 2_000,
+            onValueChange = { paragraphMs = it },
+            onFinished = {
+                onCommit(PauseDurations(minorMs, sentenceMs, paragraphMs))
+            }
+        )
+    }
+}
+
+@Composable
+private fun PauseSliderRow(
+    label: String,
+    ms: Int,
+    maxMs: Int,
+    onValueChange: (Int) -> Unit,
+    onFinished: () -> Unit
+) {
+    Column {
+        Text(
+            text = "$label: ${formatPauseSeconds(ms)}",
+            style = MaterialTheme.typography.bodyMedium
+        )
+        Slider(
+            value = ms.toFloat(),
+            onValueChange = { raw ->
+                val snapped = ((raw / 50f).roundToInt() * 50).coerceIn(0, maxMs)
+                onValueChange(snapped)
+            },
+            valueRange = 0f..maxMs.toFloat(),
+            onValueChangeFinished = onFinished
+        )
+    }
+}
+
+private fun formatPauseSeconds(ms: Int): String =
+    String.format(Locale.US, "%.2fs", ms / 1000f)

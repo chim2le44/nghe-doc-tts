@@ -68,7 +68,7 @@ import kotlinx.coroutines.withContext
 private enum class LogFilter(val label: String) {
     ALL("Tất cả"),
     WARN_ERROR("Cảnh báo & Lỗi"),
-    VIENEU_AUDIO("VieNeu & Audio")
+    PIPER_AUDIO("Piper & Audio")
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -89,8 +89,8 @@ fun DiagnosticLogScreen(
         val base = when (filter) {
             LogFilter.ALL -> logs
             LogFilter.WARN_ERROR -> logs.filter { it.level == LogLevel.WARN || it.level == LogLevel.ERROR }
-            LogFilter.VIENEU_AUDIO -> logs.filter {
-                it.tag.contains("VieNeu", ignoreCase = true) ||
+            LogFilter.PIPER_AUDIO -> logs.filter {
+                it.tag.contains("Piper", ignoreCase = true) ||
                     it.tag.contains("Playback", ignoreCase = true) ||
                     it.tag.contains("Service", ignoreCase = true)
             }

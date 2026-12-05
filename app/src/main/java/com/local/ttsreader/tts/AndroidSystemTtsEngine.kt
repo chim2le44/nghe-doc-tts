@@ -145,6 +145,7 @@ class AndroidSystemTtsEngine(private val context: Context) : TtsEngine {
                     { it.name }
                 )
             )
+            .distinctBy { it.name }
             .map { voice ->
                 val langLabel = voice.locale.getDisplayName(Locale("vi", "VN"))
                     .ifBlank { voice.locale.toLanguageTag() }

@@ -1,7 +1,7 @@
 package com.local.ttsreader.playback
 
 import com.local.ttsreader.data.db.EngineId
-import com.local.ttsreader.data.prefs.VieNeuQuality
+import com.local.ttsreader.data.prefs.PauseDurations
 
 sealed interface SleepTimerMode {
     data object Off : SleepTimerMode
@@ -26,7 +26,7 @@ data class PlaybackUiState(
     val activeEngine: EngineId = EngineId.ANDROID_TTS,
     val activeVoiceId: String? = null,
     val speed: Float = 1.0f,
-    val vieNeuQuality: VieNeuQuality = VieNeuQuality.FAST_8,
+    val pauseDurations: PauseDurations = PauseDurations.DEFAULT,
     val sleepTimer: SleepTimerMode = SleepTimerMode.Off,
     val errorMessage: String? = null
 )

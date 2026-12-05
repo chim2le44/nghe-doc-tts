@@ -1,12 +1,7 @@
-# Keep JNI methods and native helpers
--keep class com.local.ttsreader.tts.SeaG2pNative { *; }
+# Sherpa-ONNX JNI
 -keepclasseswithmembernames class * {
     native <methods>;
 }
-
-# ONNX Runtime Android & Sherpa-ONNX
--keep class ai.onnxruntime.** { *; }
--dontwarn ai.onnxruntime.**
 -keep class com.k2fsa.sherpa.onnx.** { *; }
 
 # Room & SQLite

@@ -15,8 +15,8 @@ import com.local.ttsreader.data.db.PronunciationRuleEntity
 import com.local.ttsreader.data.db.SentenceEntity
 import com.local.ttsreader.data.db.SourceType
 import com.local.ttsreader.data.prefs.CleanupOptions
+import com.local.ttsreader.data.prefs.PauseDurations
 import com.local.ttsreader.data.prefs.SettingsRepository
-import com.local.ttsreader.data.prefs.VieNeuQuality
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -133,16 +133,16 @@ class DatabaseAndPrefsTest {
         )
         db.documentDao().updatePreferredVoice(
             documentId = docId,
-            engineId = EngineId.VIENEU_NANO,
-            voiceId = "Bình"
+            engineId = EngineId.PIPER_VITS,
+            voiceId = "cake_v4:2"
         )
 
         val updated = db.documentDao().getDocumentById(docId)!!
         assertEquals(2, updated.currentChapterIndex)
         assertEquals(47, updated.currentSentenceIndex)
         assertEquals(5000L, updated.lastOpenedAt)
-        assertEquals(EngineId.VIENEU_NANO, updated.preferredEngineId)
-        assertEquals("Bình", updated.preferredVoiceId)
+        assertEquals(EngineId.PIPER_VITS, updated.preferredEngineId)
+        assertEquals("cake_v4:2", updated.preferredVoiceId)
 
         db.documentDao().updatePreferredVoice(
             documentId = docId,
@@ -229,17 +229,13 @@ class DatabaseAndPrefsTest {
         val defaults = repo.settings.first()
         assertEquals(EngineId.ANDROID_TTS, defaults.defaultEngine)
         assertNull(defaults.defaultAndroidVoice)
-        assertEquals("Ái Hân", defaults.defaultVieNeuVoice)
+        assertEquals("cake_v4:0", defaults.defaultPiperVoice)
         assertEquals(1.0f, defaults.speechSpeed, 0.001f)
-        assertEquals(VieNeuQuality.FAST_8, defaults.vieNeuQuality)
-        assertEquals(8, defaults.vieNeuQuality.steps)
-        assertEquals(-1.0f, defaults.vieNeuQuality.sway, 0.001f)
         assertEquals(CleanupOptions(true, true, true, true), defaults.cleanup)
 
-        repo.setDefaultEngine(EngineId.VIENEU_NANO)
+        repo.setDefaultEngine(EngineId.PIPER_VITS)
         repo.setDefaultAndroidVoice("vi-vn-voice")
-        repo.setDefaultVieNeuVoice("Tùng")
-        repo.setVieNeuQuality(VieNeuQuality.QUALITY_16)
+        repo.setDefaultPiperVoice("cake_v4:4")
         repo.setCleanupOptions(
             CleanupOptions(
                 stripUrls = false,
@@ -258,13 +254,15 @@ class DatabaseAndPrefsTest {
         repo.setSpeechSpeed(1.5f)
 
         val updated = repo.settings.first()
-        assertEquals(EngineId.VIENEU_NANO, updated.defaultEngine)
+        assertEquals(EngineId.PIPER_VITS, updated.defaultEngine)
         assertEquals("vi-vn-voice", updated.defaultAndroidVoice)
-        assertEquals("Tùng", updated.defaultVieNeuVoice)
+        assertEquals("cake_v4:4", updated.defaultPiperVoice)
         assertEquals(1.5f, updated.speechSpeed, 0.001f)
-        assertEquals(VieNeuQuality.QUALITY_16, updated.vieNeuQuality)
-        assertEquals(16, updated.vieNeuQuality.steps)
-        assertEquals(0.0f, updated.vieNeuQuality.sway, 0.001f)
+        assertEquals(PauseDurations.DEFAULT, updated.pauseDurations)
+
+        repo.setPauseDurations(PauseDurations(minorMs = -50, sentenceMs = 5_000, paragraphMs = 1_200))
+        val clampedPauses = repo.settings.first().pauseDurations
+        assertEquals(PauseDurations(minorMs = 0, sentenceMs = 1_500, paragraphMs = 1_200), clampedPauses)
         assertEquals(
             CleanupOptions(
                 stripUrls = false,

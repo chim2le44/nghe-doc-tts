@@ -21,7 +21,7 @@ import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.MenuBook
@@ -70,12 +70,12 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.local.ttsreader.AppContainer
 import com.local.ttsreader.data.db.EngineId
 import com.local.ttsreader.data.prefs.AppSettings
-import com.local.ttsreader.data.prefs.VieNeuQuality
 import com.local.ttsreader.diag.AppLogger
 import com.local.ttsreader.tts.ModelDownloadState
 import com.local.ttsreader.tts.PiperVoiceCatalog
 import com.local.ttsreader.tts.SpeakParams
 import com.local.ttsreader.tts.VoiceInfo
+import com.local.ttsreader.ui.components.PauseDurationControls
 import com.local.ttsreader.ui.components.SectionLabel
 import com.local.ttsreader.ui.components.TactileCard
 import com.local.ttsreader.ui.components.TactileProgressBar
@@ -104,26 +104,19 @@ fun SettingsScreen(
     val scope = rememberCoroutineScope()
 
     val settings by container.settingsRepository.settings.collectAsState(initial = AppSettings())
-    val modelState by container.modelDownloadManager.state.collectAsState()
     val piperStates by container.piperModelManager.states.collectAsState()
     val diagnosticLogs by AppLogger.logs.collectAsState()
 
     var showAndroidVoicePicker by remember { mutableStateOf(false) }
-    var showVieNeuVoicePicker by remember { mutableStateOf(false) }
     var showPiperVoicePicker by remember { mutableStateOf(false) }
-    var showDeleteModelConfirm by remember { mutableStateOf(false) }
     var deletePiperPackId by remember { mutableStateOf<String?>(null) }
     var androidVoices by remember { mutableStateOf<List<VoiceInfo>>(emptyList()) }
-    var vieNeuVoices by remember { mutableStateOf<List<VoiceInfo>>(emptyList()) }
     var piperVoices by remember { mutableStateOf<List<VoiceInfo>>(emptyList()) }
 
     var isIgnoringBatteryOpt by remember {
         mutableStateOf(checkIgnoringBatteryOptimizations(context))
     }
 
-    var isTestingSample by remember { mutableStateOf(false) }
-    var sampleError by remember { mutableStateOf<String?>(null) }
-    var sampleJob by remember { mutableStateOf<Job?>(null) }
     var isTestingPiperSample by remember { mutableStateOf(false) }
     var piperSampleError by remember { mutableStateOf<String?>(null) }
     var piperSampleJob by remember { mutableStateOf<Job?>(null) }
@@ -137,10 +130,6 @@ fun SettingsScreen(
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
-            if (sampleJob?.isActive == true) {
-                sampleJob?.cancel()
-                container.vieNeuTtsEngine.stop()
-            }
             if (piperSampleJob?.isActive == true) {
                 piperSampleJob?.cancel()
                 container.piperTtsEngine.stop()
@@ -153,16 +142,6 @@ fun SettingsScreen(
             androidVoices = withContext(Dispatchers.Default) {
                 runCatching { container.androidTtsEngine.listVoices() }.getOrDefault(emptyList())
             }
-        }
-    }
-
-    LaunchedEffect(modelState) {
-        if (modelState is ModelDownloadState.Ready) {
-            vieNeuVoices = withContext(Dispatchers.IO) {
-                runCatching { container.vieNeuTtsEngine.listVoices() }.getOrDefault(emptyList())
-            }
-        } else {
-            vieNeuVoices = emptyList()
         }
     }
 
@@ -225,26 +204,13 @@ fun SettingsScreen(
                                 )
                             )
                             FilterChip(
-                                selected = settings.defaultEngine == EngineId.VIENEU_NANO,
-                                onClick = {
-                                    scope.launch {
-                                        container.settingsRepository.setDefaultEngine(EngineId.VIENEU_NANO)
-                                    }
-                                },
-                                label = { Text("VieNeu Nano") },
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = MaterialTheme.colorScheme.primary,
-                                    selectedLabelColor = MaterialTheme.colorScheme.onPrimary
-                                )
-                            )
-                            FilterChip(
                                 selected = settings.defaultEngine == EngineId.PIPER_VITS,
                                 onClick = {
                                     scope.launch {
                                         container.settingsRepository.setDefaultEngine(EngineId.PIPER_VITS)
                                     }
                                 },
-                                label = { Text("Piper VITS (Siêu nhẹ)") },
+                                label = { Text("Piper VITS (Thuần Việt · CPU)") },
                                 colors = FilterChipDefaults.filterChipColors(
                                     selectedContainerColor = MaterialTheme.colorScheme.primary,
                                     selectedLabelColor = MaterialTheme.colorScheme.onPrimary
@@ -299,227 +265,30 @@ fun SettingsScreen(
                 }
             }
 
-            // 2. VieNeu-TTS-v3-Nano Model Manager
+            // 1b. Pause durations card
             item {
                 TactileCard(modifier = Modifier.fillMaxWidth()) {
                     Column(
                         modifier = Modifier.padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        SectionLabel("Mô hình VieNeu-TTS-v3-Nano (Offline)")
-
-                        when (val state = modelState) {
-                            ModelDownloadState.NotDownloaded -> {
-                                Text(
-                                    text = "Trạng thái: Chưa tải (~347 MB)",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                                Button(
-                                    onClick = { container.modelDownloadManager.startOrResume() }
-                                ) {
-                                    Text("Tải mô hình")
-                                }
-                            }
-
-                            is ModelDownloadState.Downloading -> {
-                                val fraction = if (state.totalBytes > 0L) {
-                                    (state.downloadedBytes.toFloat() / state.totalBytes).coerceIn(0f, 1f)
-                                } else {
-                                    0f
-                                }
-                                Text(
-                                    text = "Đang tải: ${formatMb(state.downloadedBytes)} / ${formatMb(state.totalBytes)} MB (${state.currentFile})",
-                                    style = MaterialTheme.typography.bodyMedium
-                                )
-                                TactileProgressBar(progress = fraction)
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    OutlinedButton(onClick = { container.modelDownloadManager.pause() }) {
-                                        Text("Tạm dừng")
-                                    }
-                                    TextButton(
-                                        onClick = { container.modelDownloadManager.cancelAndDeletePartial() }
-                                    ) {
-                                        Text("Hủy")
-                                    }
-                                }
-                            }
-
-                            is ModelDownloadState.Paused -> {
-                                val fraction = if (state.totalBytes > 0L) {
-                                    (state.downloadedBytes.toFloat() / state.totalBytes).coerceIn(0f, 1f)
-                                } else {
-                                    0f
-                                }
-                                Text(
-                                    text = "Tạm dừng (${formatMb(state.downloadedBytes)} / ${formatMb(state.totalBytes)} MB)",
-                                    style = MaterialTheme.typography.bodyMedium
-                                )
-                                TactileProgressBar(progress = fraction)
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Button(onClick = { container.modelDownloadManager.startOrResume() }) {
-                                        Text("Tiếp tục")
-                                    }
-                                    TextButton(
-                                        onClick = { container.modelDownloadManager.cancelAndDeletePartial() }
-                                    ) {
-                                        Text("Hủy")
-                                    }
-                                }
-                            }
-
-                            ModelDownloadState.Ready -> {
-                                Text(
-                                    text = "Trạng thái: Sẵn sàng (offline)",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.primary
-                                )
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    OutlinedButton(
-                                        onClick = {
-                                            if (isTestingSample) {
-                                                sampleJob?.cancel()
-                                                container.vieNeuTtsEngine.stop()
-                                                isTestingSample = false
-                                            } else {
-                                                sampleError = null
-                                                if (container.playbackController.state.value.isPlaying) {
-                                                    container.playbackController.pause()
-                                                }
-                                                isTestingSample = true
-                                                sampleJob = scope.launch {
-                                                    try {
-                                                        container.vieNeuTtsEngine.speak(
-                                                            text = SAMPLE_PHRASE,
-                                                            params = SpeakParams(
-                                                                voiceId = settings.defaultVieNeuVoice,
-                                                                speed = settings.speechSpeed,
-                                                                vieNeuQuality = settings.vieNeuQuality
-                                                            ),
-                                                            onAudioStart = {}
-                                                        )
-                                                    } catch (ce: CancellationException) {
-                                                        throw ce
-                                                    } catch (t: Throwable) {
-                                                        sampleError = t.message ?: "Không thể phát mẫu thử."
-                                                    } finally {
-                                                        isTestingSample = false
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    ) {
-                                        Icon(
-                                            imageVector = if (isTestingSample) Icons.Default.Stop else Icons.Default.PlayArrow,
-                                            contentDescription = null
-                                        )
-                                        Spacer(Modifier.width(4.dp))
-                                        Text(if (isTestingSample) "Dừng thử" else "Nghe thử")
-                                    }
-                                    TextButton(
-                                        onClick = { showDeleteModelConfirm = true }
-                                    ) {
-                                        Text("Xóa")
-                                    }
-                                }
-                            }
-
-                            is ModelDownloadState.Error -> {
-                                Text(
-                                    text = "Lỗi: ${state.message}",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.error
-                                )
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Button(onClick = { container.modelDownloadManager.startOrResume() }) {
-                                        Text("Tiếp tục")
-                                    }
-                                    TextButton(
-                                        onClick = { container.modelDownloadManager.cancelAndDeletePartial() }
-                                    ) {
-                                        Text("Hủy")
-                                    }
-                                }
-                            }
-                        }
-
-                        sampleError?.let { err ->
-                            Text(
-                                text = err,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.error
-                            )
-                        }
-
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-
-                        val voiceTitle = if (vieNeuVoices.isNotEmpty()) {
-                            "Giọng đọc VieNeu (${vieNeuVoices.size} giọng)"
-                        } else {
-                            "Giọng đọc VieNeu"
-                        }
-                        ListItem(
-                            colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-                            headlineContent = { Text(voiceTitle) },
-                            supportingContent = {
-                                val currentDesc = vieNeuVoices
-                                    .firstOrNull { it.id == settings.defaultVieNeuVoice }
-                                    ?.displayName
-                                    ?: settings.defaultVieNeuVoice
-                                Text(
-                                    if (modelState is ModelDownloadState.Ready) {
-                                        currentDesc
-                                    } else {
-                                        "$currentDesc (tải mô hình để chọn và nghe thử)"
-                                    }
-                                )
-                            },
-                            trailingContent = {
-                                Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null)
-                            },
-                            modifier = Modifier.clickable(enabled = modelState is ModelDownloadState.Ready) {
-                                showVieNeuVoicePicker = true
-                            }
-                        )
-
+                        SectionLabel("Nhịp nghỉ & Ngắt câu")
                         Text(
-                            text = "Chất lượng mặc định",
-                            style = MaterialTheme.typography.labelLarge
+                            text = "Điều chỉnh thời gian nghỉ giữa vế câu, câu và đoạn (tự co giãn theo tốc độ).",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            FilterChip(
-                                selected = settings.vieNeuQuality == VieNeuQuality.FAST_8,
-                                onClick = {
-                                    container.playbackController.setVieNeuQuality(VieNeuQuality.FAST_8)
-                                },
-                                label = { Text("Nhanh (8 bước)") },
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = MaterialTheme.colorScheme.primary,
-                                    selectedLabelColor = MaterialTheme.colorScheme.onPrimary
-                                ),
-                                modifier = Modifier.weight(1f)
-                            )
-                            FilterChip(
-                                selected = settings.vieNeuQuality == VieNeuQuality.QUALITY_16,
-                                onClick = {
-                                    container.playbackController.setVieNeuQuality(VieNeuQuality.QUALITY_16)
-                                },
-                                label = { Text("Chất lượng (16 bước)") },
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = MaterialTheme.colorScheme.primary,
-                                    selectedLabelColor = MaterialTheme.colorScheme.onPrimary
-                                ),
-                                modifier = Modifier.weight(1f)
-                            )
-                        }
+                        PauseDurationControls(
+                            pauses = settings.pauseDurations,
+                            onCommit = { updated ->
+                                container.playbackController.setPauseDurations(updated)
+                            }
+                        )
                     }
                 }
             }
 
-            // 2b. Piper VITS Vietnamese Packs (Lightweight CPU)
+            // 2. Piper VITS Vietnamese Packs (Lightweight CPU)
             item {
                 TactileCard(modifier = Modifier.fillMaxWidth()) {
                     Column(
@@ -528,7 +297,7 @@ fun SettingsScreen(
                     ) {
                         SectionLabel("Gói giọng Piper tiếng Việt (CPU)")
                         Text(
-                            text = "Thuần Việt, cực nhẹ (15–22 MB/gói), tổng hợp nhanh khi tắt màn hình.",
+                            text = "Thuần Việt, nhẹ (15–77 MB/gói), chạy nhanh & ít hao pin trên Snapdragon.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -572,14 +341,6 @@ fun SettingsScreen(
                                             onClick = { container.piperModelManager.cancelDownload(pack.id) }
                                         ) {
                                             Text("Hủy")
-                                        }
-                                    }
-
-                                    is ModelDownloadState.Paused -> {
-                                        Button(
-                                            onClick = { container.piperModelManager.downloadPack(pack.id) }
-                                        ) {
-                                            Text("Tải lại")
                                         }
                                     }
 
@@ -637,7 +398,8 @@ fun SettingsScreen(
                                                     text = SAMPLE_PHRASE,
                                                     params = SpeakParams(
                                                         voiceId = settings.defaultPiperVoice,
-                                                        speed = settings.speechSpeed
+                                                        speed = settings.speechSpeed,
+                                                        pauseDurations = settings.pauseDurations
                                                     ),
                                                     onAudioStart = {}
                                                 )
@@ -838,36 +600,6 @@ fun SettingsScreen(
         }
     }
 
-    if (showDeleteModelConfirm) {
-        AlertDialog(
-            onDismissRequest = { showDeleteModelConfirm = false },
-            title = { Text("Xóa mô hình VieNeu?") },
-            text = {
-                Text("Xóa bộ trọng số ngoại tuyến (~347 MB) và giải phóng bộ nhớ. Bạn có thể tải lại bất kỳ lúc nào.")
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        showDeleteModelConfirm = false
-                        sampleJob?.cancel()
-                        isTestingSample = false
-                        container.playbackController.pause()
-                        container.vieNeuTtsEngine.stop()
-                        container.vieNeuTtsEngine.onTrimMemory()
-                        container.modelDownloadManager.deleteModel()
-                    }
-                ) {
-                    Text("Xóa", color = MaterialTheme.colorScheme.error)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showDeleteModelConfirm = false }) {
-                    Text("Hủy")
-                }
-            }
-        )
-    }
-
     if (showAndroidVoicePicker) {
         ModalBottomSheet(onDismissRequest = { showAndroidVoicePicker = false }) {
             Column(
@@ -904,7 +636,7 @@ fun SettingsScreen(
                             }
                         )
                     }
-                    items(androidVoices, key = { it.id }) { voice ->
+                    itemsIndexed(androidVoices, key = { idx, voice -> "${voice.id}:$idx" }) { _, voice ->
                         ListItem(
                             colors = ListItemDefaults.colors(containerColor = Color.Transparent),
                             headlineContent = { Text(voice.displayName) },
@@ -933,46 +665,6 @@ fun SettingsScreen(
         }
     }
 
-    if (showVieNeuVoicePicker) {
-        ModalBottomSheet(onDismissRequest = { showVieNeuVoicePicker = false }) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(bottom = 24.dp)
-            ) {
-                Text(
-                    text = "Chọn giọng VieNeu-TTS-v3-Nano",
-                    style = MaterialTheme.typography.titleLarge,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
-                )
-                LazyColumn(modifier = Modifier.heightIn(max = 360.dp)) {
-                    items(vieNeuVoices, key = { it.id }) { voice ->
-                        ListItem(
-                            colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-                            headlineContent = { Text(voice.displayName) },
-                            leadingContent = {
-                                RadioButton(
-                                    selected = settings.defaultVieNeuVoice == voice.id,
-                                    onClick = {
-                                        scope.launch {
-                                            container.settingsRepository.setDefaultVieNeuVoice(voice.id)
-                                            showVieNeuVoicePicker = false
-                                        }
-                                    }
-                                )
-                            },
-                            modifier = Modifier.clickable {
-                                scope.launch {
-                                    container.settingsRepository.setDefaultVieNeuVoice(voice.id)
-                                    showVieNeuVoicePicker = false
-                                }
-                            }
-                        )
-                    }
-                }
-            }
-        }
-    }
     deletePiperPackId?.let { packId ->
         val packName = PiperVoiceCatalog.findPack(packId)?.displayName ?: packId
         AlertDialog(
@@ -1017,7 +709,7 @@ fun SettingsScreen(
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
                 )
                 LazyColumn(modifier = Modifier.heightIn(max = 360.dp)) {
-                    items(piperVoices, key = { it.id }) { voice ->
+                    itemsIndexed(piperVoices, key = { idx, voice -> "${voice.id}:$idx" }) { _, voice ->
                         ListItem(
                             colors = ListItemDefaults.colors(containerColor = Color.Transparent),
                             headlineContent = { Text(voice.displayName) },

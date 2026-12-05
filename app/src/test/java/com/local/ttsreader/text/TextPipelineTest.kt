@@ -58,6 +58,12 @@ class TextPipelineTest {
     }
 
     @Test
+    fun clean_stripsSceneBreaksAdjacentToStoryLines() {
+        val raw = "Hết cảnh một.\n***\n* * *\n• • •\nSang cảnh hai."
+        assertEquals(listOf("Hết cảnh một.", "Sang cảnh hai."), TextCleaner.clean(raw, CleanupOptions()))
+    }
+
+    @Test
     fun splitParagraphs_preservesQuotesBracketsAndVietnameseAbbreviations() {
         val p0 = "Anh hỏi: \"Đi đâu? Mấy giờ về?\", ở TP. Hồ Chí Minh lúc 3.5 giờ."
         val p1 = "ThS. Nguyễn và Dr. Smith (xem mục [1.2] — v.v.) nói don't worry! Họ đi rồi…” Đúng vậy."

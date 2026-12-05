@@ -300,6 +300,21 @@ class DocumentIngestionTest {
         }
         assertTrue(jsError != null)
         assertTrue(jsError!!.message!!.contains("JavaScript"))
+
+        webServer.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .addHeader("Content-Type", "application/pdf")
+                .setBody("%PDF-1.4")
+        )
+        var nonHtmlError: ImportException? = null
+        try {
+            fetcher.fetch(webServer.url("/file.pdf").toString())
+        } catch (e: ImportException) {
+            nonHtmlError = e
+        }
+        assertTrue(nonHtmlError != null)
+        assertTrue(nonHtmlError!!.message!!.contains("HTML"))
     }
 
     @Test

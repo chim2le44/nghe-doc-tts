@@ -8,6 +8,8 @@ object TextCleaner {
 
     private val CONTROL_CHARS_REGEX =
         Regex("[\\u0000-\\u0008\\u000B\\u000C\\u000E-\\u001F\\u007F\\u200B-\\u200D\\uFEFF]")
+    private val SCENE_BREAK_LINE_REGEX =
+        Regex("(?m)^[ \\t]*(?:[*\\-=_~•·][ \\t]*){3,}[ \\t]*$")
     private val SEPARATOR_REGEX = Regex("[=\\-*_~]{4,}")
     private val URL_REGEX = Regex("(?:https?://\\S+|www\\.\\S+)", RegexOption.IGNORE_CASE)
     private val PARAGRAPH_SPLIT_REGEX = Regex("\\n\\s*\\n+")
@@ -23,6 +25,7 @@ object TextCleaner {
 
         if (options.stripControlChars) {
             text = CONTROL_CHARS_REGEX.replace(text, "")
+            text = SCENE_BREAK_LINE_REGEX.replace(text, "")
             text = SEPARATOR_REGEX.replace(text, "")
         }
 

@@ -1,11 +1,13 @@
 package com.local.ttsreader.ingest
 
+import java.io.ByteArrayOutputStream
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import net.dankito.readability4j.Readability4J
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.ResponseBody
 import org.jsoup.Jsoup
 
 class WebArticleFetcher(private val client: OkHttpClient) {
@@ -26,7 +28,17 @@ class WebArticleFetcher(private val client: OkHttpClient) {
                 if (!response.isSuccessful) {
                     throw ImportException("Không thể tải trang web (mã lỗi ${response.code}).")
                 }
-                response.body?.string().orEmpty()
+                val contentType = response.header("Content-Type")?.lowercase()
+                if (!contentType.isNullOrBlank() &&
+                    !contentType.contains("text/") &&
+                    !contentType.contains("html") &&
+                    !contentType.contains("xml") &&
+                    !contentType.contains("xhtml")
+                ) {
+                    throw ImportException("Đường dẫn này không phải trang văn bản/HTML.")
+                }
+                val body = response.body ?: return@use ""
+                readBoundedString(body)
             }
 
             if (html.isBlank()) {
@@ -60,7 +72,31 @@ class WebArticleFetcher(private val client: OkHttpClient) {
         }
     }
 
+    private fun readBoundedString(body: ResponseBody): String {
+        val declaredLen = body.contentLength()
+        if (declaredLen > MAX_HTML_BYTES) {
+            throw ImportException("Trang web quá lớn (vượt quá 5 MB).")
+        }
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(DEFAULT_BUFFER_SIZE)
+        var total = 0L
+        body.byteStream().use { input ->
+            while (true) {
+                val read = input.read(buf)
+                if (read == -1) break
+                total += read
+                if (total > MAX_HTML_BYTES) {
+                    throw ImportException("Trang web quá lớn (vượt quá 5 MB).")
+                }
+                out.write(buf, 0, read)
+            }
+        }
+        val charset = body.contentType()?.charset(Charsets.UTF_8) ?: Charsets.UTF_8
+        return out.toString(charset.name())
+    }
+
     private companion object {
+        const val MAX_HTML_BYTES = 5L * 1024L * 1024L
         const val BROWSER_USER_AGENT =
             "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
         const val JS_OR_LOGIN_ERROR =

@@ -21,15 +21,17 @@ import com.local.ttsreader.data.db.PronunciationRuleEntity
 import com.local.ttsreader.data.db.SentenceEntity
 import com.local.ttsreader.data.db.SourceType
 import com.local.ttsreader.data.prefs.SettingsRepository
-import com.local.ttsreader.data.prefs.VieNeuQuality
-import com.local.ttsreader.tts.ChunkSpec
-import com.local.ttsreader.tts.ChunkSynthesizer
 import com.local.ttsreader.tts.GapType
 import com.local.ttsreader.tts.PcmAudioPlayer
+import com.local.ttsreader.tts.PiperModelManager
+import com.local.ttsreader.tts.PiperSynthesizer
+import com.local.ttsreader.tts.PiperVitsTtsEngine
+import com.local.ttsreader.tts.PiperVoiceCatalog
 import com.local.ttsreader.tts.SpeakParams
 import com.local.ttsreader.tts.TtsEngine
-import com.local.ttsreader.tts.VieNeuNanoTtsEngine
 import com.local.ttsreader.tts.VoiceInfo
+import java.io.File
+import okhttp3.OkHttpClient
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CopyOnWriteArrayList
@@ -82,7 +84,6 @@ class PlaybackControllerTest {
     private lateinit var dsScope: CoroutineScope
     private lateinit var settingsRepo: SettingsRepository
     private lateinit var androidEngine: FakeTtsEngine
-    private lateinit var vieNeuEngine: FakeTtsEngine
     private lateinit var piperEngine: FakeTtsEngine
     private val fakeClock = AtomicLong(10_000L)
 
@@ -101,7 +102,6 @@ class PlaybackControllerTest {
         )
         settingsRepo = SettingsRepository(dataStore)
         androidEngine = FakeTtsEngine(EngineId.ANDROID_TTS, initialReady = true)
-        vieNeuEngine = FakeTtsEngine(EngineId.VIENEU_NANO, initialReady = true)
         piperEngine = FakeTtsEngine(EngineId.PIPER_VITS, initialReady = true)
     }
 
@@ -252,39 +252,39 @@ class PlaybackControllerTest {
     }
 
     @Test
-    fun perDocumentVoice_overridesGlobalDefault_andFallsBackToAndroidTtsIfVieNeuNotReady() = runTest {
+    fun perDocumentVoice_overridesGlobalDefault_andFallsBackToAndroidTtsIfPiperNotReady() = runTest {
         val controller = createController()
         try {
             settingsRepo.setDefaultEngine(EngineId.ANDROID_TTS)
             settingsRepo.setDefaultAndroidVoice("vi-android-default")
-            settingsRepo.setDefaultVieNeuVoice("Ái Hân")
+            settingsRepo.setDefaultPiperVoice("cake_v4:0")
 
             val docOverride = insertDoc(
                 title = "Truyện giọng riêng",
-                chapters = listOf("Chương 1" to listOf("Xin chào VieNeu.")),
-                preferredEngineId = EngineId.VIENEU_NANO,
-                preferredVoiceId = "Bình"
+                chapters = listOf("Chương 1" to listOf("Xin chào Piper.")),
+                preferredEngineId = EngineId.PIPER_VITS,
+                preferredVoiceId = "cake_v4:2"
             )
 
-            vieNeuEngine.ready.set(true)
+            piperEngine.ready.set(true)
             controller.playDocument(docOverride)
-            awaitUntil(controller) { !it.isPlaying && vieNeuEngine.speakCalls.size == 1 }
+            awaitUntil(controller) { !it.isPlaying && piperEngine.speakCalls.size == 1 }
 
-            assertEquals(EngineId.VIENEU_NANO, controller.state.value.activeEngine)
-            assertEquals("Bình", controller.state.value.activeVoiceId)
+            assertEquals(EngineId.PIPER_VITS, controller.state.value.activeEngine)
+            assertEquals("cake_v4:2", controller.state.value.activeVoiceId)
             assertNull(controller.state.value.errorMessage)
-            assertEquals("Bình", vieNeuEngine.speakCalls.single().params.voiceId)
+            assertEquals("cake_v4:2", piperEngine.speakCalls.single().params.voiceId)
             assertTrue(androidEngine.speakCalls.isEmpty())
 
-            // Now VieNeu model is NOT ready -> must fall back to Android TTS with Vietnamese warning
-            vieNeuEngine.ready.set(false)
+            // Now Piper model is NOT ready -> must fall back to Android TTS with Vietnamese warning
+            piperEngine.ready.set(false)
             controller.playDocument(docOverride)
             awaitUntil(controller) { !it.isPlaying && androidEngine.speakCalls.size == 1 }
 
             assertEquals(EngineId.ANDROID_TTS, controller.state.value.activeEngine)
             assertEquals("vi-android-default", controller.state.value.activeVoiceId)
             assertEquals(
-                "Model VieNeu chưa sẵn sàng — đang phát tạm bằng Android TTS.",
+                PlaybackController.PIPER_NOT_READY_WARNING,
                 controller.state.value.errorMessage
             )
             assertEquals("vi-android-default", androidEngine.speakCalls.single().params.voiceId)
@@ -639,29 +639,29 @@ class PlaybackControllerTest {
 
         var synthLoaded = false
         var synthClosedCount = 0
-        val fakeSynth = object : ChunkSynthesizer {
+        val fakeSynth = object : PiperSynthesizer {
+            override val packId: String = "vais1000"
+            override val sampleRate: Int = 22_050
             override val isLoaded: Boolean get() = synthLoaded
-            override fun listPresetVoices(): List<VoiceInfo> = emptyList()
-            override fun normalizeAndChunk(text: String): List<ChunkSpec> {
+            override fun generate(text: String, sid: Int, speed: Float): FloatArray {
                 synthLoaded = true
-                return listOf(ChunkSpec(text, null))
+                return FloatArray(240) { 0.25f }
             }
-            override fun synthesizeChunk(
-                text: String,
-                voiceId: String?,
-                speed: Float,
-                quality: VieNeuQuality,
-                isCancelled: () -> Boolean
-            ): FloatArray = FloatArray(240)
             override fun close() {
                 synthLoaded = false
                 synthClosedCount++
             }
         }
-        val modelDir = tempFolder.newFolder("trim_model")
-        val vieNeu = VieNeuNanoTtsEngine(
-            modelDir = modelDir,
-            synthesizerFactory = {
+        val baseDir = tempFolder.newFolder("trim_piper")
+        val packDir = File(baseDir, "vais1000").apply { mkdirs() }
+        File(packDir, "model.onnx").writeBytes(byteArrayOf(1, 2, 3))
+        File(packDir, "tokens.txt").writeText("a 0\n")
+        File(packDir, "espeak-ng-data").mkdirs()
+        File(packDir, PiperVoiceCatalog.READY_MARKER).writeText("ok")
+        val manager = PiperModelManager(baseDir = baseDir, client = OkHttpClient())
+        val piper = PiperVitsTtsEngine(
+            modelManager = manager,
+            synthesizerFactory = { _, _ ->
                 synthLoaded = true
                 fakeSynth
             },
@@ -684,7 +684,7 @@ class PlaybackControllerTest {
             db = db,
             settingsRepo = settingsRepo,
             androidEngine = androidEngine,
-            vieNeuEngine = vieNeu,
+            piperEngine = piper,
             scope = this,
             ioDispatcher = StandardTestDispatcher(testScheduler)
         )
@@ -692,7 +692,7 @@ class PlaybackControllerTest {
         val serviceCtrl = Robolectric.buildService(TtsPlaybackService::class.java).create()
         val service = serviceCtrl.get()
         try {
-            vieNeu.speak("Xin chào kiểm tra bộ nhớ.", SpeakParams("Ái Hân", 1.0f)) {}
+            piper.speak("Xin chào kiểm tra bộ nhớ.", SpeakParams("vais1000:0", 1.0f)) {}
             assertTrue(synthLoaded)
 
             // UI_HIDDEN (screen-off) must NOT unload ONNX sessions
@@ -711,7 +711,7 @@ class PlaybackControllerTest {
             controller.playDocument(docId)
             awaitUntil(controller) { it.isPlaying && androidEngine.activeBlockedText == "Đang đọc" }
 
-            vieNeu.prefetch(listOf("Câu dự bị khi đang phát dài hơn hai mươi ký tự."), SpeakParams("Ái Hân", 1.0f))
+            piper.prefetch(listOf("Câu dự bị khi đang phát dài hơn hai mươi ký tự."), SpeakParams("vais1000:0", 1.0f))
             runCurrent()
             service.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL)
             assertEquals(1, synthClosedCount)
@@ -831,7 +831,6 @@ class PlaybackControllerTest {
         db = db,
         settingsRepo = settingsRepo,
         androidEngine = androidEngine,
-        vieNeuEngine = vieNeuEngine,
         piperEngine = piperEngine,
         scope = this,
         ioDispatcher = ioDispatcher,

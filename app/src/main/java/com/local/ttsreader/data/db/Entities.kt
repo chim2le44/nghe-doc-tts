@@ -8,7 +8,7 @@ import androidx.room.TypeConverter
 
 enum class SourceType { PASTE, PROCESS_TEXT, WEB, TXT, EPUB, PDF }
 
-enum class EngineId { ANDROID_TTS, VIENEU_NANO, PIPER_VITS }
+enum class EngineId { ANDROID_TTS, PIPER_VITS }
 
 class DbConverters {
     @TypeConverter
@@ -21,7 +21,9 @@ class DbConverters {
     fun fromEngineId(value: EngineId?): String? = value?.name
 
     @TypeConverter
-    fun toEngineId(value: String?): EngineId? = value?.let { EngineId.valueOf(it) }
+    fun toEngineId(value: String?): EngineId? = value?.let {
+        runCatching { EngineId.valueOf(it) }.getOrElse { EngineId.PIPER_VITS }
+    }
 }
 
 @Entity(tableName = "documents")

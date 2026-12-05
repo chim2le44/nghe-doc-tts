@@ -24,8 +24,10 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.LastPage
@@ -44,6 +46,7 @@ import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
@@ -82,7 +85,6 @@ import com.local.ttsreader.AppContainer
 import com.local.ttsreader.data.db.ChapterEntity
 import com.local.ttsreader.data.db.EngineId
 import com.local.ttsreader.data.db.SentenceEntity
-import com.local.ttsreader.data.prefs.VieNeuQuality
 import com.local.ttsreader.playback.ListeningTimeEstimator
 import com.local.ttsreader.playback.PlaybackUiState
 import com.local.ttsreader.playback.SleepTimerMode
@@ -90,6 +92,7 @@ import com.local.ttsreader.playback.TtsPlaybackService
 import com.local.ttsreader.tts.ModelDownloadState
 import com.local.ttsreader.tts.SpeakParams
 import com.local.ttsreader.tts.VoiceInfo
+import com.local.ttsreader.ui.components.PauseDurationControls
 import com.local.ttsreader.ui.components.TactileCard
 import com.local.ttsreader.ui.components.TactilePillSurface
 import java.util.Locale
@@ -121,7 +124,6 @@ fun PlayerScreen(
     val scope = rememberCoroutineScope()
     val controller = container.playbackController
     val playbackState by controller.state.collectAsState()
-    val modelState by container.modelDownloadManager.state.collectAsState()
 
     var activeSheet by remember { mutableStateOf<PlayerModalSheet?>(null) }
     var sentences by remember { mutableStateOf<List<SentenceEntity>>(emptyList()) }
@@ -182,7 +184,6 @@ fun PlayerScreen(
 
     val engineChipLabel = remember(playbackState.activeEngine, playbackState.activeVoiceId) {
         when (playbackState.activeEngine) {
-            EngineId.VIENEU_NANO -> "VieNeu: ${playbackState.activeVoiceId ?: "Mặc định"}"
             EngineId.PIPER_VITS -> "Piper: ${playbackState.activeVoiceId ?: "Mặc định"}"
             EngineId.ANDROID_TTS -> "Android TTS"
         }
@@ -477,13 +478,18 @@ fun PlayerScreen(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
                         .padding(horizontal = 16.dp)
                         .padding(bottom = 24.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     Text(
-                        text = "Tốc độ đọc: ${formatSpeed(sliderSpeed)}x",
+                        text = "Tốc độ & Nhịp nghỉ",
                         style = MaterialTheme.typography.titleLarge
+                    )
+                    Text(
+                        text = "Tốc độ đọc: ${formatSpeed(sliderSpeed)}x",
+                        style = MaterialTheme.typography.labelLarge
                     )
                     Slider(
                         value = sliderSpeed,
@@ -510,6 +516,15 @@ fun PlayerScreen(
                             )
                         }
                     }
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    Text(
+                        text = "Nhịp nghỉ dấu câu & đoạn",
+                        style = MaterialTheme.typography.titleMedium
+                    )
+                    PauseDurationControls(
+                        pauses = playbackState.pauseDurations,
+                        onCommit = { updated -> controller.setPauseDurations(updated) }
+                    )
                 }
             }
         }
@@ -609,15 +624,11 @@ fun PlayerScreen(
                 container = container,
                 currentEngine = playbackState.activeEngine,
                 currentVoiceId = playbackState.activeVoiceId,
-                currentQuality = playbackState.vieNeuQuality,
                 speechSpeed = playbackState.speed,
-                isVieNeuReady = modelState is ModelDownloadState.Ready || container.vieNeuTtsEngine.isReady(),
+                pauseDurations = playbackState.pauseDurations,
                 isPiperReady = isPiperReady,
                 onSelectVoice = { engine, voiceId ->
                     controller.setDocumentVoice(engine, voiceId)
-                },
-                onSelectQuality = { quality ->
-                    controller.setVieNeuQuality(quality)
                 },
                 onDismiss = { activeSheet = null }
             )
@@ -946,12 +957,10 @@ private fun VoiceAndQualitySheet(
     container: AppContainer,
     currentEngine: EngineId,
     currentVoiceId: String?,
-    currentQuality: VieNeuQuality,
     speechSpeed: Float,
-    isVieNeuReady: Boolean,
+    pauseDurations: com.local.ttsreader.data.prefs.PauseDurations,
     isPiperReady: Boolean,
     onSelectVoice: (EngineId, String?) -> Unit,
-    onSelectQuality: (VieNeuQuality) -> Unit,
     onDismiss: () -> Unit
 ) {
     val scope = rememberCoroutineScope()
@@ -965,7 +974,6 @@ private fun VoiceAndQualitySheet(
         previewJob = null
         previewingVoiceId = null
         container.androidTtsEngine.stop()
-        container.vieNeuTtsEngine.stop()
         container.piperTtsEngine.stop()
     }
 
@@ -981,7 +989,6 @@ private fun VoiceAndQualitySheet(
         }
         previewingVoiceId = targetKey
         val engine = when (engineId) {
-            EngineId.VIENEU_NANO -> container.vieNeuTtsEngine
             EngineId.PIPER_VITS -> container.piperTtsEngine
             EngineId.ANDROID_TTS -> container.androidTtsEngine
         }
@@ -992,7 +999,7 @@ private fun VoiceAndQualitySheet(
                     params = SpeakParams(
                         voiceId = voiceId,
                         speed = speechSpeed,
-                        vieNeuQuality = currentQuality
+                        pauseDurations = pauseDurations
                     ),
                     onAudioStart = {}
                 )
@@ -1013,17 +1020,10 @@ private fun VoiceAndQualitySheet(
         }
     }
 
-    LaunchedEffect(selectedEngine, isVieNeuReady, isPiperReady) {
+    LaunchedEffect(selectedEngine, isPiperReady) {
         voices = when (selectedEngine) {
             EngineId.ANDROID_TTS -> withContext(Dispatchers.Default) {
                 runCatching { container.androidTtsEngine.listVoices() }.getOrDefault(emptyList())
-            }
-            EngineId.VIENEU_NANO -> if (isVieNeuReady) {
-                withContext(Dispatchers.IO) {
-                    runCatching { container.vieNeuTtsEngine.listVoices() }.getOrDefault(emptyList())
-                }
-            } else {
-                emptyList()
             }
             EngineId.PIPER_VITS -> if (isPiperReady) {
                 withContext(Dispatchers.IO) {
@@ -1044,11 +1044,11 @@ private fun VoiceAndQualitySheet(
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Text(
-                text = "Giọng đọc & Chất lượng",
+                text = "Giọng đọc",
                 style = MaterialTheme.typography.titleLarge
             )
 
-            FlowRow(
+            Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
@@ -1059,18 +1059,8 @@ private fun VoiceAndQualitySheet(
                         val nextVoice = if (currentEngine == EngineId.ANDROID_TTS) currentVoiceId else null
                         onSelectVoice(EngineId.ANDROID_TTS, nextVoice)
                     },
-                    label = { Text("Android TTS") }
-                )
-                FilterChip(
-                    selected = selectedEngine == EngineId.VIENEU_NANO,
-                    onClick = {
-                        selectedEngine = EngineId.VIENEU_NANO
-                        if (isVieNeuReady) {
-                            val nextVoice = if (currentEngine == EngineId.VIENEU_NANO) currentVoiceId else null
-                            onSelectVoice(EngineId.VIENEU_NANO, nextVoice)
-                        }
-                    },
-                    label = { Text("VieNeu Nano") }
+                    label = { Text("Android TTS") },
+                    modifier = Modifier.weight(1f)
                 )
                 FilterChip(
                     selected = selectedEngine == EngineId.PIPER_VITS,
@@ -1081,48 +1071,17 @@ private fun VoiceAndQualitySheet(
                             onSelectVoice(EngineId.PIPER_VITS, nextVoice)
                         }
                     },
-                    label = { Text("Piper VITS") }
+                    label = { Text("Piper VITS (Thuần Việt)") },
+                    modifier = Modifier.weight(1f)
                 )
             }
 
             if (selectedEngine == EngineId.PIPER_VITS && !isPiperReady) {
                 Text(
-                    text = "Chưa tải gói giọng Piper nào. Vui lòng vào Cài đặt → Gói giọng Piper tiếng Việt để tải (15–22 MB/gói).",
+                    text = "Chưa tải gói giọng Piper nào. Vui lòng vào Cài đặt → Gói giọng Piper tiếng Việt để tải.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.error
                 )
-            }
-
-            if (selectedEngine == EngineId.VIENEU_NANO) {
-                Text(
-                    text = "Chất lượng tổng hợp VieNeu",
-                    style = MaterialTheme.typography.labelLarge
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    FilterChip(
-                        selected = currentQuality == VieNeuQuality.FAST_8,
-                        onClick = { onSelectQuality(VieNeuQuality.FAST_8) },
-                        label = { Text("Nhanh (8 bước)") },
-                        modifier = Modifier.weight(1f)
-                    )
-                    FilterChip(
-                        selected = currentQuality == VieNeuQuality.QUALITY_16,
-                        onClick = { onSelectQuality(VieNeuQuality.QUALITY_16) },
-                        label = { Text("Chất lượng (16 bước)") },
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-
-                if (!isVieNeuReady) {
-                    Text(
-                        text = "Mô hình VieNeu chưa tải xong. Vui lòng tải trong mục Cài đặt.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.error
-                    )
-                }
             }
 
             LazyColumn(modifier = Modifier.heightIn(max = 300.dp)) {
@@ -1154,7 +1113,7 @@ private fun VoiceAndQualitySheet(
                     }
                 }
 
-                items(voices, key = { "${it.engine.name}:${it.id}" }) { voice ->
+                itemsIndexed(voices, key = { idx, voice -> "${voice.engine.name}:${voice.id}:$idx" }) { _, voice ->
                     val isSelected = currentEngine == selectedEngine && currentVoiceId == voice.id
                     val isPreviewing = previewingVoiceId == "${selectedEngine.name}:${voice.id}"
                     ListItem(

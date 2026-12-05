@@ -4,9 +4,31 @@ import kotlin.math.abs
 import kotlin.math.pow
 import kotlin.math.sqrt
 
-object VieNeuAudioPost {
+enum class GapType(val silenceSeconds: Float) {
+    PARA(0.70f),
+    SENTENCE(0.50f),
+    MINOR(0.30f)
+}
 
-    const val DEFAULT_SAMPLE_RATE = 24_000
+data class ChunkSpec(
+    val text: String,
+    val gapAfter: GapType?
+)
+
+fun stripNonBmp(text: String): String {
+    if (text.isEmpty()) return ""
+    val sb = StringBuilder(text.length)
+    for (ch in text) {
+        if (!Character.isSurrogate(ch) && ch != '\u0000') {
+            sb.append(ch)
+        }
+    }
+    return sb.toString()
+}
+
+object AudioPost {
+
+    const val DEFAULT_SAMPLE_RATE = 22_050
     const val EDGE_THRESH_DB = -45.0f
     const val EDGE_KEEP_S = 0.04f
     const val EDGE_FADE_S = 0.005f
@@ -89,23 +111,13 @@ object VieNeuAudioPost {
         nextLeadSilence: Int,
         sampleRate: Int = DEFAULT_SAMPLE_RATE,
         gap: GapType,
-        speed: Float = 1.0f
+        speed: Float = 1.0f,
+        targetSecondsOverride: Float? = null
     ): Int {
+        val baseSeconds = targetSecondsOverride ?: gap.silenceSeconds
+        if (baseSeconds <= 0f) return 0
         val speedScale = 1f / sqrt(speed.coerceIn(0.5f, 3.0f))
-        val target = (gap.silenceSeconds * speedScale * sampleRate).toInt()
+        val target = (baseSeconds * speedScale * sampleRate).toInt()
         return maxOf(0, target - prevTailSilence - nextLeadSilence)
-    }
-
-    fun pausePadSamples(
-        prev: FloatArray,
-        next: FloatArray,
-        sampleRate: Int = DEFAULT_SAMPLE_RATE,
-        gap: GapType,
-        speed: Float = 1.0f
-    ): Int {
-        val (prevLead, prevTailRaw) = edgeSilence(prev, sampleRate)
-        val prevTail = if (prevLead >= prev.size) prev.size else prevTailRaw
-        val (nextLead, _) = edgeSilence(next, sampleRate)
-        return pausePadSamplesFromEdges(prevTail, nextLead, sampleRate, gap, speed)
     }
 }

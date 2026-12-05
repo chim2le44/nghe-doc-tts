@@ -1,7 +1,7 @@
 package com.local.ttsreader.tts
 
 import com.local.ttsreader.data.db.EngineId
-import com.local.ttsreader.data.prefs.VieNeuQuality
+import com.local.ttsreader.data.prefs.PauseDurations
 
 data class VoiceInfo(
     val id: String,
@@ -13,8 +13,8 @@ data class VoiceInfo(
 data class SpeakParams(
     val voiceId: String?,
     val speed: Float,
-    val vieNeuQuality: VieNeuQuality = VieNeuQuality.FAST_8,
-    val leadingGap: GapType? = null
+    val leadingGap: GapType? = null,
+    val pauseDurations: PauseDurations = PauseDurations.DEFAULT
 )
 
 interface TtsEngine {
