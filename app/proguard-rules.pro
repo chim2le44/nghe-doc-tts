@@ -17,6 +17,7 @@
 -dontwarn net.dankito.readability4j.**
 -dontwarn okhttp3.**
 -dontwarn okio.**
+-dontwarn org.slf4j.impl.StaticLoggerBinder
 
 # Media3
 -keep class androidx.media3.** { *; }
